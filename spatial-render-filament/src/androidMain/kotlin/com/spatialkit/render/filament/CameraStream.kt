@@ -161,6 +161,13 @@ internal class CameraStream(
     }
 
     /**
+     * The depth image last uploaded. Tracking repeats the same [DepthImage]
+     * on display-rate ticks that carry no new camera frame; those need no
+     * re-upload.
+     */
+    private var uploadedDepth: DepthImage? = null
+
+    /**
      * Uploads DEPTH16 millimeters as an RG8 texture (r = low byte, g = high
      * byte — recombined in the material) and binds it. The texture is
      * recreated only when the depth image size changes.
@@ -170,7 +177,12 @@ internal class CameraStream(
         instance: MaterialInstance,
     ) {
         var texture = depthTexture
-        if (texture == null || texture.getWidth(0) != depth.width || texture.getHeight(0) != depth.height) {
+        val sizeChanged = texture == null || texture.getWidth(0) != depth.width || texture.getHeight(0) != depth.height
+        if (!sizeChanged && depth === uploadedDepth) {
+            instance.setParameter("depthTexture", texture!!, depthSampler)
+            return
+        }
+        if (texture == null || sizeChanged) {
             texture?.let(engine::destroyTexture)
             texture =
                 Texture
@@ -191,6 +203,7 @@ internal class CameraStream(
                 Texture.Type.UBYTE,
             ),
         )
+        uploadedDepth = depth
         instance.setParameter("depthTexture", texture, depthSampler)
     }
 

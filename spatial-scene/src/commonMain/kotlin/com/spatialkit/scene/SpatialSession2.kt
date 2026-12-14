@@ -13,6 +13,7 @@ import com.spatialkit.render.AnchorType
 import com.spatialkit.render.SceneNode
 import com.spatialkit.render.SceneRenderer
 import com.spatialkit.tracking.TrackingConfig
+import com.spatialkit.tracking.TrackingFailedException
 import com.spatialkit.tracking.TrackingFrame
 import com.spatialkit.tracking.TrackingProvider
 
@@ -25,8 +26,10 @@ import com.spatialkit.tracking.TrackingProvider
  * Per tick (frame thread): tracking update → anchor states applied to the
  * scene → queued gestures → user [onFrame] callback (which mutates nodes,
  * v1's update model) → scene snapshot → [SceneRenderer.submitScene] →
- * render. Exceptions are reported once as [EngineError.RuntimeError] and
- * the loop keeps ticking.
+ * render. Exceptions thrown on the frame path are reported as
+ * [EngineError.RuntimeError] (at most once per second while they persist)
+ * and the loop keeps ticking. A mid-session tracking failure stops the loop
+ * and is reported as [EngineError.SessionFailed]; [resume] retries it.
  *
  * The frame callback still receives v1's [FrameData] (adapted from
  * [TrackingFrame]) so existing demo/app code ports without changes.
@@ -34,11 +37,12 @@ import com.spatialkit.tracking.TrackingProvider
  * Named SpatialSession2 only while the v1 SpatialSession exists — renamed
  * to SpatialSession when the v1 engine modules are deleted.
  */
-public class SpatialSession2(
-    provider: TrackingProvider,
-    renderer: SceneRenderer,
+public class SpatialSession2 internal constructor(
+    public val runtime: SpatialRuntime2,
 ) {
-    public val runtime: SpatialRuntime2 = SpatialRuntime2(provider, renderer)
+    /** Creates a session over [provider] and [renderer], ticked by the platform vsync. */
+    public constructor(provider: TrackingProvider, renderer: SceneRenderer) :
+        this(SpatialRuntime2(provider, renderer))
 
     /** The mutable scene graph; submitted to the renderer every frame. */
     public val scene: SpatialScene = SpatialScene()
@@ -56,19 +60,23 @@ public class SpatialSession2(
     /**
      * Whether real-world occlusion of virtual content is in effect for this
      * session: the renderer supports it, the provider reports depth on this
-     * device, and the last [start] config asked for it ([TrackingConfig.depth]).
+     * device, and the config the session was initialized with asked for it
+     * ([TrackingConfig.depth]).
      * [com.spatialkit.render.RenderCapabilities.supportsOcclusion] alone is
-     * only the renderer's half. Meaningful after [start].
+     * only the renderer's half. False before the first successful [start].
      */
     public val occlusionActive: Boolean
         get() =
             renderer.capabilities.supportsOcclusion &&
                 provider.capabilities.supportsDepth &&
-                lastConfig.depth
+                runtime.activeConfig?.depth == true
+
+    /** Whether the frame loop is running (started and not paused or failed). */
+    public val isRunning: Boolean get() = runtime.isRunning
 
     private var userFrameCallback: ((FrameData) -> Unit)? = null
     private var errorCallback: ((EngineError) -> Unit)? = null
-    private var errorReported = false
+    private var lastErrorReportNanos = Long.MIN_VALUE
     private var lastConfig: TrackingConfig = TrackingConfig()
 
     /** Latest adapted frame, cached for screen-point picking. */
@@ -85,7 +93,11 @@ public class SpatialSession2(
 
     /**
      * Starts tracking and the frame loop. Suspends until tracking runs;
-     * throws on setup failure.
+     * throws on setup failure, after which [start] may be called again.
+     *
+     * The tracking provider is initialized once per session, with the first
+     * [config] that starts successfully; a different config on a later call
+     * is ignored (see [SpatialRuntime2.activeConfig]).
      */
     public suspend fun start(
         config: TrackingConfig = TrackingConfig(),
@@ -94,19 +106,14 @@ public class SpatialSession2(
     ) {
         userFrameCallback = onFrame
         errorCallback = onError
-        errorReported = false
+        lastErrorReportNanos = Long.MIN_VALUE
         lastConfig = config
         runtime.onFrame = ::handleFrame
-        runtime.onFrameError = { t ->
-            if (!errorReported) {
-                errorReported = true
-                errorCallback?.invoke(
-                    EngineError.RuntimeError(
-                        reason = "Frame loop error: ${t.message}",
-                        cause = t,
-                    ),
-                )
-            }
+        runtime.onFrameError = ::reportFrameError
+        renderer.setContentErrorListener { error ->
+            errorCallback?.invoke(
+                EngineError.AssetError(reason = "Node '${error.nodeId}': ${error.message}", cause = error.cause),
+            )
         }
         runtime.start(config)
     }
@@ -124,8 +131,27 @@ public class SpatialSession2(
         runtime.start(lastConfig)
     }
 
+    private fun reportFrameError(t: Throwable) {
+        if (t is TrackingFailedException) {
+            errorCallback?.invoke(EngineError.SessionFailed(reason = t.message ?: "Tracking session failed"))
+            return
+        }
+        // A persistently throwing onFrame would otherwise flood the app with
+        // one report per vsync; report the first and then at most once a second.
+        val now = runtime.lastTickNanos
+        if (lastErrorReportNanos != Long.MIN_VALUE && now - lastErrorReportNanos < ERROR_REPORT_INTERVAL_NANOS) return
+        lastErrorReportNanos = now
+        errorCallback?.invoke(
+            EngineError.RuntimeError(
+                reason = "Frame loop error: ${t.message}",
+                cause = t,
+            ),
+        )
+    }
+
     /** Stops and releases the provider, renderer, and scene. */
     public fun dispose() {
+        renderer.setContentErrorListener(null)
         runtime.dispose()
         scene.clear()
         anchorBindings.clear()
@@ -215,15 +241,25 @@ public class SpatialSession2(
 
         for (request in requests) {
             if (request.id in anchorBindings || request.id in failedAnchors) continue
+            var planeId: String? = null
             val pose =
                 when (val type = request.type) {
                     is AnchorType.World ->
                         com.spatialkit.tracking.Pose(type.position, type.rotation)
 
+                    // Oriented to the surface: the anchor's +Y follows the hit normal.
                     is AnchorType.HitTest ->
-                        com.spatialkit.tracking.Pose(type.hitPoint, Quaternion.IDENTITY)
+                        com.spatialkit.tracking.Pose(
+                            type.hitPoint,
+                            if (type.hitNormal.lengthSquared() > 1e-6f) {
+                                Quaternion.fromToRotation(Vec3.UP, type.hitNormal.normalized())
+                            } else {
+                                Quaternion.IDENTITY
+                            },
+                        )
 
                     is AnchorType.Plane -> {
+                        planeId = type.planeId
                         val plane = frame?.planes?.firstOrNull { it.id == type.planeId }
                         plane?.let {
                             com.spatialkit.tracking.Pose(
@@ -244,7 +280,7 @@ public class SpatialSession2(
                     }
                 }
             if (pose != null) {
-                provider.createAnchor(pose)?.let { providerId ->
+                provider.createAnchor(pose, planeId)?.let { providerId ->
                     anchorBindings[request.id] = providerId
                 }
             }
@@ -278,3 +314,6 @@ public class SpatialSession2(
         }
     }
 }
+
+/** Minimum spacing between two [EngineError.RuntimeError] reports. */
+private const val ERROR_REPORT_INTERVAL_NANOS = 1_000_000_000L

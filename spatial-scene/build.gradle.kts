@@ -36,6 +36,9 @@ kotlin {
 
             // glTF parsing (GltfLoader); internal only
             implementation(libs.kotlinx.serialization.json)
+
+            // Runtime lifecycle serialization (Mutex)
+            implementation(libs.kotlinx.coroutines.core)
         }
 
         commonTest.dependencies {

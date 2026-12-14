@@ -64,9 +64,13 @@ class PrimitiveMeshesTest {
             assertEquals(0.5f, cubeMax[axis], 1e-5f)
         }
 
+        // Diameter 1, matching SceneRaycaster and the scene layer's
+        // geometrySize (2 × radius).
         val (sphereMin, sphereMax) = bounds(mesh(GeometryType.SPHERE))
-        assertEquals(-1f, sphereMin[1], 1e-5f)
-        assertEquals(1f, sphereMax[1], 1e-5f)
+        for (axis in 0..2) {
+            assertEquals(-0.5f, sphereMin[axis], 1e-5f)
+            assertEquals(0.5f, sphereMax[axis], 1e-5f)
+        }
 
         val (cylMin, cylMax) = bounds(mesh(GeometryType.CYLINDER))
         assertEquals(-0.5f, cylMin[1], 1e-5f)
@@ -147,6 +151,42 @@ class PrimitiveMeshesTest {
             assertTrue(abs(sqrt(x * x + y * y + z * z + w * w) - 1f) < 1e-3f, "vertex $v quaternion length")
             assertTrue(w >= 0f, "vertex $v handedness sign")
         }
+    }
+
+    @Test
+    fun capsuleHonorsCapRadiusAndIsClosedAtTheEquators() {
+        val r = 0.2f
+        val halfWall = 0.5f - r
+        val m = PrimitiveMeshes.build(GeometryData(GeometryType.CAPSULE, capsuleRadius = r))
+        var minY = Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        var maxRadial = 0f
+        var bottomEquator = 0
+        var topEquator = 0
+        for (v in 0 until m.vertexCount) {
+            val x = m.positions[v * 3]
+            val y = m.positions[v * 3 + 1]
+            val z = m.positions[v * 3 + 2]
+            minY = minOf(minY, y)
+            maxY = maxOf(maxY, y)
+            val radial = sqrt(x * x + z * z)
+            maxRadial = maxOf(maxRadial, radial)
+            // Every vertex lies on the capsule surface: distance r from the
+            // core segment y ∈ [-halfWall, halfWall].
+            val dy = y - y.coerceIn(-halfWall, halfWall)
+            assertEquals(r, sqrt(radial * radial + dy * dy), 1e-4f, "vertex $v off the capsule surface")
+            if (abs(radial - r) < 1e-4f) {
+                if (abs(y - halfWall) < 1e-4f) topEquator++
+                if (abs(y + halfWall) < 1e-4f) bottomEquator++
+            }
+        }
+        assertEquals(-0.5f, minY, 1e-4f)
+        assertEquals(0.5f, maxY, 1e-4f)
+        assertEquals(r, maxRadial, 1e-4f)
+        // Both hemispheres start on their equator ring (the cylinder wall
+        // joins them without a gap or fold).
+        assertTrue(topEquator > 0, "top equator ring missing")
+        assertEquals(topEquator, bottomEquator, "bottom equator ring missing")
     }
 
     @Test

@@ -231,9 +231,22 @@ public class CapsuleNode(
         this.color = color
     }
 
-    override val geometrySize: Vec3 get() = Vec3(radius * 2, height, radius * 2)
+    // Uniform size so the hemispherical caps stay round; the proportions
+    // travel as GeometryData.capsuleRadius. A height below 2r is a sphere.
+    private val totalHeight: Float get() = maxOf(height, radius * 2f, MIN_CAPSULE_HEIGHT)
 
-    override fun buildGeometry(): GeometryData = GeometryData(type = GeometryType.CAPSULE)
+    override val geometrySize: Vec3 get() = totalHeight.let { Vec3(it, it, it) }
+
+    override fun buildGeometry(): GeometryData =
+        GeometryData(
+            type = GeometryType.CAPSULE,
+            capsuleRadius = (radius / totalHeight).coerceIn(MIN_CAPSULE_RADIUS_RATIO, 0.5f),
+        )
+
+    private companion object {
+        const val MIN_CAPSULE_HEIGHT = 1e-6f
+        const val MIN_CAPSULE_RADIUS_RATIO = 1e-4f
+    }
 }
 
 /**

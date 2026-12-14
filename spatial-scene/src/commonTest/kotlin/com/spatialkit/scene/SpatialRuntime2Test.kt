@@ -59,7 +59,10 @@ class SpatialRuntime2Test {
             screenY: Float,
         ): HitTestResult? = null
 
-        override fun createAnchor(pose: Pose): String? = null
+        override fun createAnchor(
+            pose: Pose,
+            planeId: String?,
+        ): String? = null
 
         override fun removeAnchor(anchorId: String) {}
     }
@@ -105,7 +108,7 @@ class SpatialRuntime2Test {
         runTest {
             val provider = CountingProvider()
             val renderer = CountingRenderer()
-            val runtime = SpatialRuntime2(provider, renderer)
+            val runtime = testRuntime(provider, renderer)
 
             runtime.start()
             runtime.stop()
@@ -123,7 +126,7 @@ class SpatialRuntime2Test {
         runTest {
             val provider = CountingProvider()
             val renderer = CountingRenderer()
-            val runtime = SpatialRuntime2(provider, renderer)
+            val runtime = testRuntime(provider, renderer)
             runtime.start()
 
             runtime.dispose()

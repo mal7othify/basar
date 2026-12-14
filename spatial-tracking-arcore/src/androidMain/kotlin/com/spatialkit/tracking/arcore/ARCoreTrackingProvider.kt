@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.hardware.display.DisplayManager
+import android.view.Display
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import com.google.ar.core.Anchor
@@ -20,6 +22,8 @@ import com.google.ar.core.Plane
 import com.google.ar.core.Point
 import com.google.ar.core.Session
 import com.google.ar.core.exceptions.CameraNotAvailableException
+import com.google.ar.core.exceptions.NotTrackingException
+import com.google.ar.core.exceptions.SessionPausedException
 import com.google.ar.core.exceptions.UnavailableApkTooOldException
 import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
 import com.google.ar.core.exceptions.UnavailableDeviceNotCompatibleException
@@ -42,12 +46,14 @@ import com.spatialkit.tracking.TrackedImage
 import com.spatialkit.tracking.TrackedImageStatus
 import com.spatialkit.tracking.TrackingCapabilities
 import com.spatialkit.tracking.TrackingConfig
+import com.spatialkit.tracking.TrackingFailedException
 import com.spatialkit.tracking.TrackingFrame
 import com.spatialkit.tracking.TrackingProvider
 import com.spatialkit.tracking.TrackingSessionState
 import com.spatialkit.tracking.TrackingState
 import com.spatialkit.tracking.TrackingUnavailableException
 import com.spatialkit.tracking.Vec3
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -147,9 +153,39 @@ public class ARCoreTrackingProvider(
     @Volatile
     private var displayGeometryDirty = true
 
+    // A 180° rotation (landscape ↔ reverse landscape) does not change the
+    // surface size, so onResized never fires; listen to the display itself
+    // (hello_ar's DisplayRotationHelper) to keep ARCore's rotation current.
+    private val displayManager: DisplayManager? = context.getSystemService(DisplayManager::class.java)
+    private var displayListenerRegistered = false
+    private val displayListener =
+        object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+
+            override fun onDisplayRemoved(displayId: Int) = Unit
+
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY) refreshDisplayRotation()
+            }
+        }
+
     private var lastFrameTimeNanos = 0L
     private var lastCubemapTimestampNs = 0L
-    private var lastTimestamp = 0L
+
+    // Last plane / tracked-image lists reported while the camera was
+    // tracking; repeated during a transient tracking drop so dependent
+    // content (shadow catchers, image-anchored nodes) is not torn down.
+    private var lastPlanes: List<DetectedPlane> = emptyList()
+    private var lastTrackedImages: List<TrackedImage> = emptyList()
+
+    // update() runs at display rate (60–120 Hz) but the camera delivers
+    // ~30 fps; on ticks that repeat the previous camera frame, the derived
+    // world state is reused instead of rebuilt.
+    private var lastCameraTimestamp = 0L
+    private var lastDepth: DepthImage? = null
+
+    /** The latest estimate without its cubemap, repeated on ticks with no new camera frame. */
+    private var lastLight: LightEstimate? = null
 
     // Scratch buffers for the per-frame UV transform (NDC quad corners →
     // camera texture UVs); recomputed only when display geometry changes.
@@ -163,10 +199,14 @@ public class ARCoreTrackingProvider(
 
     override suspend fun initialize(config: TrackingConfig) {
         withContext(Dispatchers.Main) {
+            val current = _state.value
+            check(current !is TrackingSessionState.Disposed) { "Provider is disposed" }
+            // Failed is retryable here only when initialization itself failed
+            // (no session); a mid-session failure is retried through start().
             check(
-                _state.value is TrackingSessionState.Uninitialized ||
-                    _state.value is TrackingSessionState.Disposed,
-            ) { "Provider already initialized (state=${_state.value})" }
+                current is TrackingSessionState.Uninitialized ||
+                    (current is TrackingSessionState.Failed && session == null),
+            ) { "Provider already initialized (state=$current)" }
 
             _state.value = TrackingSessionState.Initializing
             trackingConfig = config
@@ -238,7 +278,16 @@ public class ARCoreTrackingProvider(
                     )
 
                 _state.value = TrackingSessionState.Ready
+            } catch (e: CancellationException) {
+                // The caller went away (e.g. the view left composition while
+                // the availability check was polling): not a failure.
+                releaseSession()
+                _state.value = TrackingSessionState.Uninitialized
+                throw e
             } catch (e: Exception) {
+                // Never keep a half-configured session: initialize() is retried
+                // from scratch (permission granted later, install finished).
+                releaseSession()
                 val installPending =
                     e is TrackingUnavailableException &&
                         e.reason == TrackingUnavailableException.Reason.INSTALL_REQUESTED
@@ -353,23 +402,41 @@ public class ARCoreTrackingProvider(
 
     override suspend fun start() {
         withContext(Dispatchers.Main) {
-            check(_state.value is TrackingSessionState.Ready) {
-                "Provider not ready (state=${_state.value})"
-            }
-            val arSession = checkNotNull(session)
+            val current = _state.value
+            if (current is TrackingSessionState.Running) return@withContext
+            val arSession = session
+            // Ready, or Failed after a mid-session camera loss (the session
+            // is kept): both resume the platform session.
+            check(
+                arSession != null &&
+                    (current is TrackingSessionState.Ready || current is TrackingSessionState.Failed),
+            ) { "Provider not ready (state=$current)" }
             try {
                 arSession.resume()
                 _state.value = TrackingSessionState.Running
+                if (!displayListenerRegistered) {
+                    // null handler: callbacks on this (main) thread's looper.
+                    displayManager?.registerDisplayListener(displayListener, null)
+                    displayListenerRegistered = true
+                }
+                refreshDisplayRotation()
             } catch (e: CameraNotAvailableException) {
                 _state.value = TrackingSessionState.Failed("Camera not available: ${e.message}", e)
-                throw e
+                throw TrackingFailedException("Camera not available: ${e.message}", e)
             }
         }
     }
 
     override fun stop() {
-        val arSession = session ?: return
         lastFrame = null
+        // Re-baseline frame timing: the first frame after a resume must not
+        // report the whole background interval as its deltaTime.
+        lastFrameTimeNanos = 0L
+        if (displayListenerRegistered) {
+            displayManager?.unregisterDisplayListener(displayListener)
+            displayListenerRegistered = false
+        }
+        val arSession = session ?: return
         try {
             arSession.pause()
             _state.value = TrackingSessionState.Ready
@@ -379,14 +446,37 @@ public class ARCoreTrackingProvider(
     }
 
     override fun dispose() {
+        if (_state.value is TrackingSessionState.Disposed) return
         stop()
-        lastFrame = null
         anchorMap.values.forEach { it.detach() }
         anchorMap.clear()
+        releaseSession()
+        _capabilities = null
+        _state.value = TrackingSessionState.Disposed
+    }
+
+    private fun refreshDisplayRotation() {
+        val rotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: return
+        if (rotation != displayRotation) {
+            displayRotation = rotation
+            displayGeometryDirty = true
+        }
+    }
+
+    /** Closes the platform session and forgets everything bound to it. */
+    private fun releaseSession() {
+        lastFrame = null
         session?.close()
         session = null
         arConfig = null
-        _state.value = TrackingSessionState.Disposed
+        textureNamesApplied = false
+        displayGeometryDirty = true
+        uvTransform = null
+        lastPlanes = emptyList()
+        lastTrackedImages = emptyList()
+        lastCameraTimestamp = 0L
+        lastDepth = null
+        lastLight = null
     }
 
     /**
@@ -434,7 +524,18 @@ public class ARCoreTrackingProvider(
             try {
                 arSession.update()
             } catch (e: CameraNotAvailableException) {
+                // Another app took the camera (or it failed). Pause so the
+                // session can be resumed by start(); the runtime observes
+                // Failed, stops its loop and reports the error.
+                try {
+                    arSession.pause()
+                } catch (pauseError: Exception) {
+                    SpatialLog.warn(TAG, pauseError) { "error pausing ARCore session after camera loss" }
+                }
+                lastFrame = null
                 _state.value = TrackingSessionState.Failed("Camera lost: ${e.message}", e)
+                return null
+            } catch (e: SessionPausedException) {
                 return null
             }
         // No camera image yet (session warming up) — the external texture is
@@ -464,6 +565,27 @@ public class ARCoreTrackingProvider(
         // screen-space math works (the v1 lesson).
         val pose = camera.displayOrientedPose
 
+        val newCameraFrame = frame.timestamp != lastCameraTimestamp
+        lastCameraTimestamp = frame.timestamp
+        if (newCameraFrame) {
+            if (isTracking) {
+                lastPlanes = detectedPlanes(arSession)
+                lastTrackedImages = trackedImages(arSession)
+            }
+            // Depth only while tracking; a stale depth map would occlude
+            // virtual content at the wrong pixels once the camera moves.
+            lastDepth = if (isTracking) acquireDepth(frame) else null
+        }
+        val light: LightEstimate? =
+            when {
+                !isTracking -> null
+                newCameraFrame -> lightEstimate(frame).also { lastLight = it?.withoutCubemap() }
+                // Repeat the last estimate minus its cubemap: a cubemap is a
+                // one-shot upload, and the renderer skips the IBL rebuild when
+                // the harmonics are unchanged.
+                else -> lastLight
+            }
+
         val nearPlane = trackingConfig?.nearPlane ?: 0.1f
         val farPlane = trackingConfig?.farPlane ?: 100f
         val projection = FloatArray(16)
@@ -482,15 +604,20 @@ public class ARCoreTrackingProvider(
             viewMatrix = view,
             projectionMatrix = projection,
             trackingState = camera.trackingState.toTrackingState(),
-            planes = if (isTracking) detectedPlanes(arSession) else emptyList(),
-            lightEstimate = if (isTracking) lightEstimate(frame) else null,
+            // Planes and images persist through a transient tracking drop;
+            // trackingState carries the quality.
+            planes = lastPlanes,
+            lightEstimate = light,
             // The texture ARCore actually wrote this frame — with multiple
             // registered names ARCore rotates through them (double-buffering),
             // and the renderer must bind the per-frame one.
             cameraImage = CameraImage(frame.cameraTextureName, uvTransform ?: FALLBACK_UVS),
-            depthImage = if (isTracking) acquireDepth(frame) else null,
-            anchors = if (isTracking) anchorStates() else emptyList(),
-            trackedImages = if (isTracking) trackedImages(arSession) else emptyList(),
+            depthImage = lastDepth,
+            // Anchors are always reported: ARCore keeps their last pose with
+            // a PAUSED state, which is what the scene layer needs to keep
+            // anchored content in place (and fire onLost) during a drop.
+            anchors = anchorStates(),
+            trackedImages = lastTrackedImages,
             nearPlane = nearPlane,
             farPlane = farPlane,
         )
@@ -546,14 +673,12 @@ public class ARCoreTrackingProvider(
         )
     }
 
-    override fun createAnchor(pose: Pose): String? = createAnchor(pose, planeId = null)
-
     /**
      * Creates an anchor at [pose], attached to the detected plane [planeId]
      * when given (plane-attached anchors track more stably than free-space
      * ones). Returns the anchor id, or null when ARCore refused.
      */
-    public fun createAnchor(
+    override fun createAnchor(
         pose: Pose,
         planeId: String?,
     ): String? {
@@ -572,6 +697,12 @@ public class ARCoreTrackingProvider(
                             .firstOrNull { "plane-${it.hashCode()}" == id }
                     }
                 plane?.createAnchor(arPose) ?: arSession.createAnchor(arPose)
+            } catch (e: NotTrackingException) {
+                // Expected until tracking is established; the scene layer
+                // retries next frame. Not worth a stack trace per tick.
+                return null
+            } catch (e: SessionPausedException) {
+                return null
             } catch (e: Exception) {
                 SpatialLog.warn(TAG, e) { "createAnchor failed" }
                 return null
@@ -590,7 +721,9 @@ public class ARCoreTrackingProvider(
     private fun detectedPlanes(arSession: Session): List<DetectedPlane> =
         arSession
             .getAllTrackables(Plane::class.java)
-            .filter { it.trackingState == ArTrackingState.TRACKING }
+            // A subsumed plane was merged into another one; ARCore keeps
+            // reporting it, which would double shadow catchers and hits.
+            .filter { it.trackingState == ArTrackingState.TRACKING && it.subsumedBy == null }
             .map { plane ->
                 val pose = plane.centerPose
                 val polygon: FloatBuffer = plane.polygon
@@ -885,3 +1018,17 @@ public class ARCoreTrackingProvider(
         val FALLBACK_UVS = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
     }
 }
+
+private fun LightEstimate.withoutCubemap(): LightEstimate =
+    if (environmentCubemap == null) {
+        this
+    } else {
+        LightEstimate(
+            ambientIntensity = ambientIntensity,
+            ambientColor = ambientColor,
+            mainLightIntensityLux = mainLightIntensityLux,
+            mainLightColor = mainLightColor,
+            mainLightDirection = mainLightDirection,
+            sphericalHarmonics = sphericalHarmonics,
+        )
+    }

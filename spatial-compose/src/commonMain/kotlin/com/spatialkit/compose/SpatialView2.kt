@@ -22,6 +22,7 @@ import com.spatialkit.scene.SpatialScene
 import com.spatialkit.scene.SpatialSession2
 import com.spatialkit.tracking.TrackingConfig
 import com.spatialkit.tracking.TrackingUnavailableException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -38,7 +39,18 @@ import kotlinx.coroutines.launch
  * locals in them is safe across recompositions.
  *
  * The session pauses while the hosting lifecycle is paused (camera
- * released, frame loop stopped) and resumes with it.
+ * released, frame loop stopped) and resumes with it. A start that failed
+ * for a reason the user can fix outside the app (camera permission, AR
+ * runtime install) is retried when the host resumes.
+ *
+ * [config] is read when the session first starts; tracking keeps that
+ * configuration for the lifetime of this view, and later changes are
+ * ignored. To switch configuration, key the view (for example with
+ * `key(config) { SpatialView2(...) }`) so a new session is created.
+ *
+ * On Android, rotation recreates the session (anchors and imperatively added
+ * nodes are lost) unless the hosting Activity handles configuration changes
+ * itself (`android:configChanges="orientation|screenSize|screenLayout"`).
  *
  * On Android, a missing or outdated ARCore launches the Play Store install
  * flow and the session starts once the app resumes; an unsupported device
@@ -86,12 +98,22 @@ public fun SpatialView2(
             }
         }
 
-    LaunchedEffect(built) {
+    // Transfer the built nodes AND anchors into the live session (anchored
+    // DSL content only appears once the session creates its provider
+    // anchor). A rebuild removes only what the previous build added, so
+    // nodes the app added imperatively (placed objects) survive.
+    DisposableEffect(built) {
         built.error?.let { e ->
             currentOnError(EngineError.AssetError(e.message ?: "Failed to parse model asset", e))
         }
-        session.scene.clear()
-        built.scene.nodes.forEach { session.scene.add(it) }
+        val nodes = built.scene.nodes
+        val anchors = built.scene.allAnchors
+        anchors.forEach { session.scene.addAnchor(it) }
+        nodes.forEach { session.scene.add(it) }
+        onDispose {
+            nodes.forEach { session.scene.remove(it) }
+            anchors.forEach { session.scene.removeAnchor(it) }
+        }
     }
 
     SpatialSurface2(
@@ -99,27 +121,37 @@ public fun SpatialView2(
         modifier = if (gesturesEnabled) modifier.spatialGestures(session.interactions) else modifier,
     )
 
-    // Bumped to re-run the start effect after an AR runtime install flow
-    // returns (TrackingUnavailableException.Reason.INSTALL_REQUESTED).
+    // Bumped to re-run the start effect when a start that failed for a
+    // user-fixable reason should be retried (AR runtime install returned,
+    // camera permission granted from settings).
     var startAttempt by remember { mutableIntStateOf(0) }
-    val awaitingInstall = remember { BooleanArray(1) }
-    LaunchedEffect(session, config, startAttempt) {
+    val retryStartOnResume = remember { BooleanArray(1) }
+    // Config is read once per session (see KDoc); deliberately not a key.
+    val initialConfig = remember(session) { config }
+    LaunchedEffect(session, startAttempt) {
         try {
             session.start(
-                config = config,
+                config = initialConfig,
                 onFrame = { frame -> currentOnFrame(frame) },
                 onError = { error -> currentOnError(error) },
             )
+            // A pause during the start leaves the session stopped; it is
+            // still ready (the lifecycle observer resumes it).
             currentOnSessionReady(session)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: TrackingUnavailableException) {
             when (e.reason) {
                 // The platform install UI is up; not an error yet. The
                 // lifecycle observer retries once the host resumes.
-                TrackingUnavailableException.Reason.INSTALL_REQUESTED -> awaitingInstall[0] = true
+                TrackingUnavailableException.Reason.INSTALL_REQUESTED -> retryStartOnResume[0] = true
 
                 TrackingUnavailableException.Reason.DEVICE_NOT_SUPPORTED -> currentOnError(EngineError.NotSupported)
 
-                TrackingUnavailableException.Reason.PERMISSION_DENIED -> currentOnError(EngineError.PermissionDenied)
+                TrackingUnavailableException.Reason.PERMISSION_DENIED -> {
+                    retryStartOnResume[0] = true
+                    currentOnError(EngineError.PermissionDenied)
+                }
 
                 TrackingUnavailableException.Reason.INSTALL_REQUIRED,
                 TrackingUnavailableException.Reason.INSTALL_DECLINED,
@@ -130,6 +162,8 @@ public fun SpatialView2(
                     )
             }
         } catch (e: Exception) {
+            // e.g. the camera is held by another app: worth retrying on resume.
+            retryStartOnResume[0] = true
             currentOnError(
                 EngineError.InitializationFailed(
                     reason = e.message ?: "Tracking session failed to start",
@@ -153,10 +187,10 @@ public fun SpatialView2(
                     }
 
                     Lifecycle.Event.ON_RESUME -> {
-                        if (awaitingInstall[0]) {
-                            // Back from the AR runtime install flow: run the
+                        if (retryStartOnResume[0]) {
+                            // Back from the install flow or settings: run the
                             // typed start path again rather than resume().
-                            awaitingInstall[0] = false
+                            retryStartOnResume[0] = false
                             pausedByLifecycle = false
                             startAttempt++
                         } else if (pausedByLifecycle) {
@@ -164,6 +198,8 @@ public fun SpatialView2(
                             scope.launch {
                                 try {
                                     session.resume()
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
                                     currentOnError(
                                         EngineError.SessionFailed(

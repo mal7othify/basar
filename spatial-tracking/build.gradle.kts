@@ -26,7 +26,8 @@ kotlin {
             // api: TrackingFrame/hitTest signatures expose core math types
             api(project(":spatial-core"))
 
-            implementation(libs.kotlinx.coroutines.core)
+            // api: TrackingProvider.state exposes StateFlow
+            api(libs.kotlinx.coroutines.core)
         }
 
         commonTest.dependencies {

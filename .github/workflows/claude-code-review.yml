@@ -37,9 +37,14 @@ jobs:
           track_progress: true
           prompt: |
             Review this pull request as an experienced Kotlin Multiplatform
-            reviewer. Basar is a KMP AR/VR library with a strict layered
-            architecture (spatial-core → spatial-engine → platform engines /
-            spatial-scene → spatial-dsl → spatial-compose).
+            reviewer. Basar is a KMP AR library with a layered architecture:
+            spatial-core (math) → spatial-tracking (TrackingProvider contract)
+            and spatial-render (SceneRenderer contract + SceneData) →
+            platform adapters (spatial-tracking-arcore, spatial-render-filament)
+            and spatial-scene (scene graph, SpatialSession2/SpatialRuntime2) →
+            spatial-dsl → spatial-compose. The v1 spatial-engine* modules are a
+            compatibility layer kept for iOS until the ARKit adapter lands;
+            new code must not add dependencies on them.
 
             Focus on, in priority order:
             1. Correctness bugs — especially in shared commonMain code, which
@@ -49,8 +54,9 @@ jobs:
                scene/dsl.
             3. KMP hygiene — expect/actual pairing, target parity, code that
                belongs in commonMain leaking into a platform source set.
-            4. Public API changes — anything touching a module's `api/*.api`
-               dump is a binary-compatibility change; call it out.
+            4. Public API changes — the library is pre-1.0 but heading for a
+               freeze; call out new public API, data classes in public
+               signatures, and anything touching an `api/*.api` dump.
             5. Concurrency, resource leaks (GPU buffers, native handles), and
                per-frame allocations on the render path.
 

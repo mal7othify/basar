@@ -8,11 +8,11 @@ import platform.QuartzCore.CADisplayLink
 import platform.darwin.NSObject
 
 @OptIn(ExperimentalForeignApi::class)
-public actual class FrameTicker {
+internal actual class FrameTicker : FrameSource {
     private var displayLink: CADisplayLink? = null
     private var target: TickTarget? = null
 
-    public actual fun start(onFrame: (frameTimeNanos: Long) -> Unit) {
+    actual override fun start(onFrame: (frameTimeNanos: Long) -> Unit) {
         stop()
         val tickTarget = TickTarget { link -> onFrame((link.timestamp * 1e9).toLong()) }
         target = tickTarget
@@ -22,7 +22,7 @@ public actual class FrameTicker {
             }
     }
 
-    public actual fun stop() {
+    actual override fun stop() {
         displayLink?.invalidate()
         displayLink = null
         target = null

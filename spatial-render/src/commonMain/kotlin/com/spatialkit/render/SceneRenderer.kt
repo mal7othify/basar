@@ -56,6 +56,18 @@ public interface SceneRenderer {
     public fun submitScene(scene: SceneData)
 
     /**
+     * Receives scene content the renderer could not display — an
+     * undecodable texture, an unparsable GLB, an invalid custom mesh. The
+     * offending node is skipped (a bad texture falls back to untextured) and
+     * the rest of the scene keeps rendering; each piece of bad content is
+     * reported once, not every frame. Called on the frame thread.
+     *
+     * Pass null to stop receiving reports. The default implementation
+     * ignores the listener (renderers that cannot fail per node).
+     */
+    public fun setContentErrorListener(listener: ((ContentError) -> Unit)?) {}
+
+    /**
      * Loads a binary glTF (.glb) asset and returns a handle to the live model
      * instance. The model is added to the scene immediately; position it with
      * [setModelTransform] and animate it with [setAnimation].
@@ -84,6 +96,21 @@ public interface SceneRenderer {
 
     /** Frees all renderer resources. The renderer is unusable afterwards. */
     public fun dispose()
+}
+
+/**
+ * Scene content a [SceneRenderer] could not display.
+ *
+ * @property nodeId The [SceneNode.id] of the node that was skipped or degraded
+ * @property message Human-readable description of what is wrong with the content
+ * @property cause The underlying exception, if any
+ */
+public class ContentError(
+    public val nodeId: String,
+    public val message: String,
+    public val cause: Throwable? = null,
+) {
+    override fun toString(): String = "ContentError(nodeId=$nodeId, message=$message)"
 }
 
 /** What this renderer can actually do on this device. */

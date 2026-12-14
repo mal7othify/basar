@@ -213,8 +213,9 @@ public sealed class Animation {
     public val isComplete: Boolean
         get() = elapsedTime >= duration
 
+    /** Progress in 0..1; a zero (or negative) duration completes immediately. */
     public val progress: Float
-        get() = (elapsedTime / duration).coerceIn(0f, 1f)
+        get() = if (duration > 0f) (elapsedTime / duration).coerceIn(0f, 1f) else 1f
 
     internal abstract fun update(deltaTime: Float)
 }

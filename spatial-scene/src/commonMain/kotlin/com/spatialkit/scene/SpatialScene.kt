@@ -174,6 +174,17 @@ public class SpatialScene {
     }
 
     /**
+     * Adds an existing [anchor] (for example one created in a scene built
+     * separately and transferred into a live session), keeping its
+     * registered callbacks. Replaces any anchor with the same id.
+     *
+     * @param anchor Anchor to add
+     */
+    public fun addAnchor(anchor: SpatialAnchor) {
+        lock.withLock { anchors[anchor.id] = anchor }
+    }
+
+    /**
      * Get an anchor by ID.
      *
      * @param id Anchor ID

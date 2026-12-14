@@ -22,9 +22,10 @@ internal class MeshData(
 }
 
 /**
- * Generators for [GeometryType] primitives, matching the v1 unit-size
- * contracts (cube 1x1x1, sphere radius 1, plane 1x1 facing +Y, cylinder
- * r=0.5 h=1, capsule r=0.5 total h=1 — all centered at the origin). The
+ * Generators for [GeometryType] primitives, matching the unit-size
+ * contracts shared with `SceneRaycaster` (cube 1x1x1, sphere diameter 1,
+ * plane 1x1 facing +Y, cylinder r=0.5 h=1, capsule total h=1 with cap
+ * radius [GeometryData.capsuleRadius] — all centered at the origin). The
  * scene layer bakes node size × scale into the transform, so these stay
  * unit-sized.
  */
@@ -32,10 +33,10 @@ internal object PrimitiveMeshes {
     fun build(geometry: GeometryData): MeshData =
         when (geometry.type) {
             GeometryType.CUBE -> cube()
-            GeometryType.SPHERE -> sphere(radius = 1f)
+            GeometryType.SPHERE -> sphere(radius = 0.5f)
             GeometryType.PLANE -> plane()
             GeometryType.CYLINDER -> cylinder(radius = 0.5f, height = 1f)
-            GeometryType.CAPSULE -> capsule(radius = 0.5f, totalHeight = 1f)
+            GeometryType.CAPSULE -> capsule(radius = geometry.capsuleRadius.coerceIn(1e-4f, 0.5f), totalHeight = 1f)
             GeometryType.CUSTOM_MESH -> custom(geometry)
         }
 
@@ -44,7 +45,19 @@ internal object PrimitiveMeshes {
             requireNotNull(geometry.vertices) { "CUSTOM_MESH requires vertices" }
         val indices =
             requireNotNull(geometry.indices) { "CUSTOM_MESH requires indices" }
+        require(positions.isNotEmpty() && positions.size % 3 == 0) {
+            "CUSTOM_MESH vertices length ${positions.size} is not a non-zero multiple of 3"
+        }
+        require(indices.isNotEmpty() && indices.size % 3 == 0) {
+            "CUSTOM_MESH indices length ${indices.size} is not a non-zero multiple of 3 (triangle list)"
+        }
         val vertexCount = positions.size / 3
+        // Out-of-range indices would read past the vertex buffer on the GPU.
+        for (index in indices) {
+            require(index in 0 until vertexCount) {
+                "CUSTOM_MESH index $index out of range for $vertexCount vertices"
+            }
+        }
         val normals =
             geometry.normals ?: computeVertexNormals(positions, indices)
         val uvs = geometry.uvs ?: FloatArray(vertexCount * 2)
@@ -219,8 +232,10 @@ internal object PrimitiveMeshes {
     ): MeshData {
         val cylHalf = max(0f, totalHeight / 2f - radius)
         // Build as one lat-long sweep whose equator is stretched apart by
-        // the cylinder half-height: stacks for the top hemisphere, one
-        // stretched band, stacks for the bottom hemisphere.
+        // the cylinder half-height: rings 0..stacks are the top hemisphere
+        // (ending on the equator), ring stacks+1 repeats the equator shifted
+        // down (the band between the two is the cylinder wall), and rings
+        // stacks+1..2*stacks+1 are the bottom hemisphere.
         val rings = stacks * 2 + 1
         val vertexCount = (rings + 1) * (slices + 1)
         val positions = FloatArray(vertexCount * 3)
@@ -235,7 +250,7 @@ internal object PrimitiveMeshes {
                 if (topHalf) {
                     PI / 2 * ring / stacks
                 } else {
-                    PI / 2 + PI / 2 * (ring - stacks - 1 + 1).toDouble() / stacks
+                    PI / 2 + PI / 2 * (ring - stacks - 1).toDouble() / stacks
                 }
             val ny = cos(phi).toFloat()
             val ringRadius = sin(phi).toFloat()

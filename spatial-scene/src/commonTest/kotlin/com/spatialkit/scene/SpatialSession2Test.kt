@@ -66,9 +66,15 @@ class SpatialSession2Test {
             screenY: Float,
         ): HitTestResult? = null
 
-        override fun createAnchor(pose: Pose): String {
+        val createdPlaneIds = mutableListOf<String?>()
+
+        override fun createAnchor(
+            pose: Pose,
+            planeId: String?,
+        ): String {
             val id = "provider-${nextAnchorId++}"
             created += id to pose
+            createdPlaneIds += planeId
             return id
         }
 
@@ -140,13 +146,13 @@ class SpatialSession2Test {
     @Test
     fun occlusionIsActiveOnlyWhenRendererProviderAndConfigAgree() =
         runTest {
-            val capable = SpatialSession2(FakeProvider(supportsDepth = true), FakeRenderer(supportsOcclusion = true))
+            val capable = testSession(FakeProvider(supportsDepth = true), FakeRenderer(supportsOcclusion = true))
             assertFalse(capable.occlusionActive) // depth is opt-in
             capable.start(TrackingConfig(depth = true))
             assertTrue(capable.occlusionActive)
             capable.dispose()
 
-            val noDepth = SpatialSession2(FakeProvider(supportsDepth = false), FakeRenderer(supportsOcclusion = true))
+            val noDepth = testSession(FakeProvider(supportsDepth = false), FakeRenderer(supportsOcclusion = true))
             noDepth.start(TrackingConfig(depth = true))
             assertFalse(noDepth.occlusionActive)
             noDepth.dispose()
@@ -155,7 +161,7 @@ class SpatialSession2Test {
     @Test
     fun submitsSceneEveryTickEvenWithoutTracking() {
         val renderer = FakeRenderer()
-        val session = SpatialSession2(FakeProvider(), renderer)
+        val session = testSession(FakeProvider(), renderer)
         session.scene.add(CubeNode(size = 0.1f))
         session.handleFrame(null)
         session.handleFrame(null)
@@ -171,7 +177,7 @@ class SpatialSession2Test {
     @Test
     fun worldAnchorIsCreatedOnProviderAndTracksBack() {
         val provider = FakeProvider()
-        val session = SpatialSession2(provider, FakeRenderer())
+        val session = testSession(provider, FakeRenderer())
         val anchor =
             session.scene.createAnchor(
                 AnchorType.World(Vec3(1f, 2f, 3f), Quaternion.IDENTITY),
@@ -203,7 +209,7 @@ class SpatialSession2Test {
     @Test
     fun planeAnchorWaitsForPlaneThenResolvesWithOffset() {
         val provider = FakeProvider()
-        val session = SpatialSession2(provider, FakeRenderer())
+        val session = testSession(provider, FakeRenderer())
         session.scene.createAnchor(
             AnchorType.Plane(planeId = "floor", offsetFromCenter = Vec3(0.5f, 0f, 0f)),
         )
@@ -223,12 +229,31 @@ class SpatialSession2Test {
         session.handleFrame(frame(planes = listOf(floor)))
         assertEquals(1, provider.created.size)
         assertEquals(Vec3(0.5f, -1f, 0f), provider.created[0].second.position)
+        assertEquals(listOf<String?>("floor"), provider.createdPlaneIds, "plane anchors attach to their plane")
+    }
+
+    @Test
+    fun hitTestAnchorIsOrientedToTheSurfaceNormal() {
+        val provider = FakeProvider()
+        val session = testSession(provider, FakeRenderer())
+        session.scene.createAnchor(AnchorType.HitTest(hitPoint = Vec3(0f, 0f, -1f), hitNormal = Vec3(0f, 0f, 1f)))
+
+        session.handleFrame(frame())
+
+        val up =
+            provider.created
+                .single()
+                .second.rotation * Vec3.UP
+        assertEquals(0f, up.x, 1e-5f)
+        assertEquals(0f, up.y, 1e-5f)
+        assertEquals(1f, up.z, 1e-5f)
+        assertEquals(listOf<String?>(null), provider.createdPlaneIds)
     }
 
     @Test
     fun removedAnchorIsRemovedFromProvider() {
         val provider = FakeProvider()
-        val session = SpatialSession2(provider, FakeRenderer())
+        val session = testSession(provider, FakeRenderer())
         val anchor = session.scene.createAnchor(AnchorType.World(Vec3.ZERO, Quaternion.IDENTITY))
         session.handleFrame(frame())
         val providerId = provider.created[0].first
@@ -241,7 +266,7 @@ class SpatialSession2Test {
     @Test
     fun persistentAnchorFailsHonestly() {
         val provider = FakeProvider()
-        val session = SpatialSession2(provider, FakeRenderer())
+        val session = testSession(provider, FakeRenderer())
         val anchor = session.scene.createAnchor(AnchorType.Persistent("old-handle"))
 
         session.handleFrame(frame())
@@ -253,7 +278,7 @@ class SpatialSession2Test {
 
     @Test
     fun contentRaycastSeesLatestSnapshot() {
-        val session = SpatialSession2(FakeProvider(), FakeRenderer())
+        val session = testSession(FakeProvider(), FakeRenderer())
         val cube = CubeNode(size = 1f)
         cube.position = Vec3(0f, 0f, -2f)
         session.scene.add(cube)

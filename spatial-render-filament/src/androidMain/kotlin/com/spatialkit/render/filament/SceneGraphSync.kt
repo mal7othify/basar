@@ -17,8 +17,10 @@ import com.google.android.filament.android.TextureHelper
 import com.google.android.filament.gltfio.AssetLoader
 import com.google.android.filament.gltfio.FilamentAsset
 import com.google.android.filament.gltfio.ResourceLoader
+import com.spatialkit.core.log.SpatialLog
 import com.spatialkit.core.math.Matrix4
 import com.spatialkit.render.AnimationState
+import com.spatialkit.render.ContentError
 import com.spatialkit.render.GeometryData
 import com.spatialkit.render.MaterialData
 import com.spatialkit.render.MaterialType
@@ -72,6 +74,7 @@ internal class SceneGraphSync(
     private val textures = HashMap<String, Texture>()
 
     private class MeshState(
+        val nodeId: String,
         val entity: Int,
         var vertexBuffer: VertexBuffer,
         var indexBuffer: IndexBuffer,
@@ -88,11 +91,25 @@ internal class SceneGraphSync(
         val asset: FilamentAsset,
         var contentKey: String,
         var animation: AnimationState?,
-        var animationStartNanos: Long,
+        /** Accumulated playback position of the current clip, in seconds. */
+        var clipTime: Float,
+        /** Frame time of the last animation advance; -1 while paused or unstarted. */
+        var lastAdvanceNanos: Long,
         var worldMatrix: FloatArray,
         var castsShadow: Boolean,
         var inScene: Boolean,
     )
+
+    /** Receives content that could not be displayed (see SceneRenderer.setContentErrorListener). */
+    var onContentError: ((ContentError) -> Unit)? = null
+
+    /**
+     * Content that failed to build, keyed by node id → the failing geometry
+     * (meshes) or contentKey (models). A node whose content is unchanged is
+     * skipped silently instead of re-failing (and re-reporting) every frame.
+     */
+    private val failedContent = HashMap<String, Any>()
+    private val failedTextureIds = HashSet<String>()
 
     private val meshes = LinkedHashMap<String, MeshState>()
     private val models = LinkedHashMap<String, ModelState>()
@@ -148,6 +165,8 @@ internal class SceneGraphSync(
                 modelIterator.remove()
             }
         }
+        failedContent.keys.retainAll(liveIds)
+        failedTextureIds.retainAll(liveTextureIds)
         val textureIterator = textures.entries.iterator()
         while (textureIterator.hasNext()) {
             val (id, texture) = textureIterator.next()
@@ -162,19 +181,26 @@ internal class SceneGraphSync(
     fun advanceAnimations(frameTimeNanos: Long) {
         for (state in models.values) {
             val animation = state.animation ?: continue
-            if (!animation.playing) continue
+            if (!animation.playing) {
+                // Paused: hold the pose; resuming continues from clipTime.
+                state.lastAdvanceNanos = -1L
+                continue
+            }
             val animator = state.asset.instance.animator
             if (animation.clip !in 0 until animator.animationCount) continue
 
-            if (state.animationStartNanos < 0) state.animationStartNanos = frameTimeNanos
-            val elapsed =
-                (frameTimeNanos - state.animationStartNanos) * 1e-9f * animation.speed + animation.timeOffset
+            // Accumulate rather than derive from a start time, so a speed
+            // change or pause/resume continues smoothly instead of jumping.
+            if (state.lastAdvanceNanos >= 0) {
+                state.clipTime += (frameTimeNanos - state.lastAdvanceNanos) * 1e-9f * animation.speed
+            }
+            state.lastAdvanceNanos = frameTimeNanos
             val duration = animator.getAnimationDuration(animation.clip)
             val time =
                 when {
                     duration <= 0f -> 0f
-                    animation.loop -> elapsed.mod(duration)
-                    else -> elapsed.coerceAtMost(duration)
+                    animation.loop -> state.clipTime.mod(duration)
+                    else -> state.clipTime.coerceIn(0f, duration)
                 }
             animator.applyAnimation(animation.clip, time)
             animator.updateBoneMatrices()
@@ -235,6 +261,8 @@ internal class SceneGraphSync(
         visible: Boolean,
         castsShadow: Boolean,
     ) {
+        // The id previously named a model: drop it before building a mesh.
+        models.remove(node.id)?.let(::destroyModel)
         var state = meshes[node.id]
 
         if (state != null && state.geometry !== node.geometry && state.geometry != node.geometry) {
@@ -245,7 +273,17 @@ internal class SceneGraphSync(
         }
 
         if (state == null) {
-            state = createMesh(node, worldMatrix, castsShadow)
+            val failed = failedContent[node.id]
+            if (failed != null && (failed === node.geometry || failed == node.geometry)) return
+            state =
+                try {
+                    createMesh(node, worldMatrix, castsShadow)
+                } catch (e: IllegalArgumentException) {
+                    failedContent[node.id] = node.geometry
+                    reportContentError(node.id, "Invalid mesh geometry: ${e.message}", e)
+                    return
+                }
+            failedContent.remove(node.id)
             meshes[node.id] = state
         } else {
             if (state.material !== node.material && state.material != node.material) {
@@ -324,6 +362,7 @@ internal class SceneGraphSync(
 
         val state =
             MeshState(
+                nodeId = node.id,
                 entity = entity,
                 vertexBuffer = vertexBuffer,
                 indexBuffer = indexBuffer,
@@ -364,17 +403,32 @@ internal class SceneGraphSync(
         }
         instance.setDoubleSided(material.doubleSided)
         val textureData = material.baseColorTexture
-        val texture = if (textureData != null) textureFor(textureData) else whiteTexture
+        val texture = textureData?.let { textureFor(it, nodeId = state.nodeId) } ?: whiteTexture
         instance.setParameter("baseColorMap", texture, samplerFor(textureData))
         state.material = material
     }
 
-    private fun textureFor(data: TextureData): Texture =
-        textures.getOrPut(data.id) {
-            val bitmap =
-                requireNotNull(BitmapFactory.decodeByteArray(data.data, 0, data.data.size)) {
-                    "Could not decode texture '${data.id}' (${data.data.size} bytes, ${data.mimeType})"
-                }
+    /**
+     * The GPU texture for [data], decoding and uploading it on first use.
+     * Null when the image cannot be decoded: the caller renders untextured
+     * and the failure is reported once per texture id.
+     */
+    private fun textureFor(
+        data: TextureData,
+        nodeId: String,
+    ): Texture? {
+        textures[data.id]?.let { return it }
+        if (data.id in failedTextureIds) return null
+        val bitmap = BitmapFactory.decodeByteArray(data.data, 0, data.data.size)
+        if (bitmap == null) {
+            failedTextureIds += data.id
+            reportContentError(
+                nodeId,
+                "Could not decode texture '${data.id}' (${data.data.size} bytes, ${data.mimeType}); rendering untextured",
+            )
+            return null
+        }
+        return textures.getOrPut(data.id) {
             val texture =
                 Texture
                     .Builder()
@@ -392,6 +446,16 @@ internal class SceneGraphSync(
             texture.generateMipmaps(engine)
             texture
         }
+    }
+
+    private fun reportContentError(
+        nodeId: String,
+        message: String,
+        cause: Throwable? = null,
+    ) {
+        SpatialLog.warn(TAG, cause) { "node '$nodeId': $message" }
+        onContentError?.invoke(ContentError(nodeId, message, cause))
+    }
 
     private fun samplerFor(data: TextureData?): FilamentSampler {
         val sampler = data?.sampler
@@ -427,6 +491,8 @@ internal class SceneGraphSync(
         visible: Boolean,
         castsShadow: Boolean,
     ) {
+        // The id previously named a mesh: drop it before building a model.
+        meshes.remove(node.id)?.let(::destroyMesh)
         var state = models[node.id]
 
         if (state != null && state.contentKey != node.contentKey) {
@@ -436,15 +502,19 @@ internal class SceneGraphSync(
         }
 
         if (state == null) {
+            if (failedContent[node.id] == node.contentKey) return
             val buffer =
                 ByteBuffer.allocateDirect(node.glb.size).apply {
                     put(node.glb)
                     rewind()
                 }
-            val asset =
-                requireNotNull(assetLoader.createAsset(buffer)) {
-                    "gltfio could not parse the GLB asset for scene node '${node.id}'"
-                }
+            val asset = assetLoader.createAsset(buffer)
+            if (asset == null) {
+                failedContent[node.id] = node.contentKey
+                reportContentError(node.id, "gltfio could not parse the GLB asset (${node.glb.size} bytes)")
+                return
+            }
+            failedContent.remove(node.id)
             resourceLoader.loadResources(asset)
             asset.releaseSourceData()
             state =
@@ -452,7 +522,8 @@ internal class SceneGraphSync(
                     asset = asset,
                     contentKey = node.contentKey,
                     animation = node.animation,
-                    animationStartNanos = -1L,
+                    clipTime = node.animation?.timeOffset ?: 0f,
+                    lastAdvanceNanos = -1L,
                     worldMatrix = worldMatrix.copyOf(),
                     castsShadow = castsShadow,
                     inScene = false,
@@ -462,9 +533,19 @@ internal class SceneGraphSync(
             val tm = engine.transformManager
             tm.setTransform(tm.getInstance(asset.root), worldMatrix)
         } else {
-            if (state.animation != node.animation) {
-                state.animation = node.animation
-                state.animationStartNanos = -1L
+            val previous = state.animation
+            val next = node.animation
+            if (previous != next) {
+                // Only a different clip (or an explicit new start offset)
+                // restarts playback; speed/loop/playing changes continue from
+                // the current position.
+                if (next != null &&
+                    (previous == null || previous.clip != next.clip || previous.timeOffset != next.timeOffset)
+                ) {
+                    state.clipTime = next.timeOffset
+                    state.lastAdvanceNanos = -1L
+                }
+                state.animation = next
             }
             if (state.castsShadow != castsShadow) {
                 state.castsShadow = castsShadow
@@ -555,6 +636,7 @@ internal class SceneGraphSync(
     }
 
     private companion object {
+        const val TAG = "SceneGraphSync"
         val IDENTITY = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     }
 }

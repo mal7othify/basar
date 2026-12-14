@@ -4,10 +4,10 @@ import java.util.Timer
 import java.util.TimerTask
 
 /** JVM (test/preview) ticker: a plain 60 Hz timer — no real vsync exists. */
-public actual class FrameTicker {
+internal actual class FrameTicker : FrameSource {
     private var timer: Timer? = null
 
-    public actual fun start(onFrame: (frameTimeNanos: Long) -> Unit) {
+    actual override fun start(onFrame: (frameTimeNanos: Long) -> Unit) {
         stop()
         timer =
             Timer("spatial-frame-ticker", true).also { t ->
@@ -23,7 +23,7 @@ public actual class FrameTicker {
             }
     }
 
-    public actual fun stop() {
+    actual override fun stop() {
         timer?.cancel()
         timer = null
     }

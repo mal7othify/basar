@@ -18,6 +18,7 @@ import com.google.android.filament.gltfio.ResourceLoader
 import com.google.android.filament.gltfio.UbershaderProvider
 import com.spatialkit.render.AnimationClip
 import com.spatialkit.render.AnimationState
+import com.spatialkit.render.ContentError
 import com.spatialkit.render.ModelHandle
 import com.spatialkit.render.RenderCapabilities
 import com.spatialkit.render.SceneRenderer
@@ -73,7 +74,8 @@ public class FilamentRenderer(
             lookAt(0.0, 0.9, 2.6, 0.0, 0.4, 0.0, 0.0, 1.0, 0.0)
         }
 
-    private val assetLoader = AssetLoader(engine, UbershaderProvider(engine), EntityManager.get())
+    private val materialProvider = UbershaderProvider(engine)
+    private val assetLoader = AssetLoader(engine, materialProvider, EntityManager.get())
     private val resourceLoader = ResourceLoader(engine)
 
     private val skybox: Skybox =
@@ -154,8 +156,19 @@ public class FilamentRenderer(
     }
     private var sceneSyncStarted = false
 
+    private var contentErrorListener: ((ContentError) -> Unit)? = null
+
+    override fun setContentErrorListener(listener: ((ContentError) -> Unit)?) {
+        contentErrorListener = listener
+        if (sceneSyncStarted) sceneSync.onContentError = listener
+    }
+
     override fun submitScene(scene: com.spatialkit.render.SceneData) {
-        sceneSyncStarted = true
+        if (disposed) return
+        if (!sceneSyncStarted) {
+            sceneSyncStarted = true
+            sceneSync.onContentError = contentErrorListener
+        }
         sceneSync.submit(scene)
     }
 
@@ -218,6 +231,7 @@ public class FilamentRenderer(
     }
 
     override suspend fun loadModel(glb: ByteArray): ModelHandle {
+        check(!disposed) { "Renderer is disposed" }
         val buffer =
             ByteBuffer.allocateDirect(glb.size).apply {
                 put(glb)
@@ -252,6 +266,7 @@ public class FilamentRenderer(
         matrix: FloatArray,
     ) {
         require(matrix.size == 16) { "Expected a 4x4 column-major matrix (16 floats), got ${matrix.size}" }
+        if (disposed) return
         val model = models[handle.id] ?: return
         val tm = engine.transformManager
         tm.setTransform(tm.getInstance(model.asset.root), matrix)
@@ -261,12 +276,14 @@ public class FilamentRenderer(
         handle: ModelHandle,
         state: AnimationState?,
     ) {
+        if (disposed) return
         val model = models[handle.id] ?: return
         model.animation = state
         model.animationStartNanos = -1L
     }
 
     override fun destroyModel(handle: ModelHandle) {
+        if (disposed) return
         val model = models.remove(handle.id) ?: return
         scene.removeEntities(model.asset.entities)
         assetLoader.destroyAsset(model.asset)
@@ -304,6 +321,8 @@ public class FilamentRenderer(
         cameraStream = null
         resourceLoader.destroy()
         assetLoader.destroy()
+        materialProvider.destroyMaterials()
+        materialProvider.destroy()
 
         swapChain?.let(engine::destroySwapChain)
         swapChain = null

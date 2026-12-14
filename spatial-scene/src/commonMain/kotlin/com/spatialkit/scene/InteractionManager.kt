@@ -119,6 +119,9 @@ public class InteractionManager internal constructor() {
         scene: SpatialScene,
         raycast: (Vec3, Vec3) -> RaycastResult?,
     ) {
+        // A new gesture never inherits the previous target: if its
+        // TransformEnd was lost, a drag on empty space must not move it.
+        activeNode = null
         val hit = pick(event.screenX, event.screenY, frame, raycast) ?: return
         val node = resolveNode(scene, hit.nodeId) ?: return
         val target =

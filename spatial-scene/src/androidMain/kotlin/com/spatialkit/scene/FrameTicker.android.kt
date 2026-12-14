@@ -2,10 +2,10 @@ package com.spatialkit.scene
 
 import android.view.Choreographer
 
-public actual class FrameTicker {
+internal actual class FrameTicker : FrameSource {
     private var callback: Choreographer.FrameCallback? = null
 
-    public actual fun start(onFrame: (frameTimeNanos: Long) -> Unit) {
+    actual override fun start(onFrame: (frameTimeNanos: Long) -> Unit) {
         stop()
         val frameCallback =
             object : Choreographer.FrameCallback {
@@ -19,7 +19,7 @@ public actual class FrameTicker {
         Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
-    public actual fun stop() {
+    actual override fun stop() {
         callback?.let(Choreographer.getInstance()::removeFrameCallback)
         callback = null
     }

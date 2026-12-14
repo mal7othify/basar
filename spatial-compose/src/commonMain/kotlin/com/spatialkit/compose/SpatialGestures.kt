@@ -86,42 +86,47 @@ private suspend fun PointerInputScope.detectTransformGesturesWithLifecycle(
         var started = false
 
         awaitFirstDown(requireUnconsumed = false)
-        var canceled: Boolean
-        do {
-            val event = awaitPointerEvent()
-            canceled = event.changes.fastAny { it.isConsumed }
-            if (!canceled) {
-                val zoomChange = event.calculateZoom()
-                val rotationChange = event.calculateRotation()
-                val panChange = event.calculatePan()
+        // End the gesture even when this coroutine is cancelled mid-drag
+        // (gesturesEnabled toggled, view removed), so the session never keeps
+        // a stale drag target.
+        try {
+            var canceled: Boolean
+            do {
+                val event = awaitPointerEvent()
+                canceled = event.changes.fastAny { it.isConsumed }
+                if (!canceled) {
+                    val zoomChange = event.calculateZoom()
+                    val rotationChange = event.calculateRotation()
+                    val panChange = event.calculatePan()
 
-                if (!started) {
-                    accumulatedZoom *= zoomChange
-                    accumulatedRotation += rotationChange
-                    accumulatedPan += panChange
+                    if (!started) {
+                        accumulatedZoom *= zoomChange
+                        accumulatedRotation += rotationChange
+                        accumulatedPan += panChange
 
-                    val centroidSize = event.calculateCentroidSize(useCurrent = false)
-                    val zoomMotion = abs(1 - accumulatedZoom) * centroidSize
-                    val rotationMotion =
-                        abs(accumulatedRotation * PI.toFloat() * centroidSize / 180f)
-                    val panMotion = accumulatedPan.getDistance()
+                        val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                        val zoomMotion = abs(1 - accumulatedZoom) * centroidSize
+                        val rotationMotion =
+                            abs(accumulatedRotation * PI.toFloat() * centroidSize / 180f)
+                        val panMotion = accumulatedPan.getDistance()
 
-                    if (zoomMotion > touchSlop || rotationMotion > touchSlop || panMotion > touchSlop) {
-                        started = true
-                        onGestureStart(event.calculateCentroid(useCurrent = false))
+                        if (zoomMotion > touchSlop || rotationMotion > touchSlop || panMotion > touchSlop) {
+                            started = true
+                            onGestureStart(event.calculateCentroid(useCurrent = false))
+                        }
+                    }
+
+                    if (started) {
+                        if (zoomChange != 1f || rotationChange != 0f || panChange != Offset.Zero) {
+                            onGesture(event.calculateCentroid(useCurrent = true), zoomChange, rotationChange)
+                        }
+                        event.changes.fastForEach { if (it.positionChanged()) it.consume() }
                     }
                 }
-
-                if (started) {
-                    if (zoomChange != 1f || rotationChange != 0f || panChange != Offset.Zero) {
-                        onGesture(event.calculateCentroid(useCurrent = true), zoomChange, rotationChange)
-                    }
-                    event.changes.fastForEach { if (it.positionChanged()) it.consume() }
-                }
-            }
-        } while (!canceled && event.changes.fastAny { it.pressed })
-
-        if (started) onGestureEnd()
+            } while (!canceled && event.changes.fastAny { it.pressed })
+        } finally {
+            if (started) onGestureEnd()
+        }
     }
 }
 

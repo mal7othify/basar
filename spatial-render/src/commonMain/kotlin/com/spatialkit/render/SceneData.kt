@@ -141,6 +141,10 @@ public sealed interface SceneNode {
  * @property indices Triangle indices (32-bit, so >65k-vertex meshes work), null for primitives
  * @property normals Normal vectors (x,y,z triplets), null for primitives
  * @property uvs Texture coordinates (u,v pairs), null if no texture
+ * @property capsuleRadius [GeometryType.CAPSULE] only: the cap radius of the
+ *   unit-height capsule, in (0, 0.5]. 0.5 is a sphere. Capsules need this
+ *   because their proportions cannot be expressed by a non-uniform scale
+ *   without squashing the hemispherical caps.
  */
 public data class GeometryData(
     val type: GeometryType,
@@ -148,6 +152,7 @@ public data class GeometryData(
     val indices: IntArray? = null,
     val normals: FloatArray? = null,
     val uvs: FloatArray? = null,
+    val capsuleRadius: Float = 0.5f,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -156,6 +161,7 @@ public data class GeometryData(
         other as GeometryData
 
         if (type != other.type) return false
+        if (capsuleRadius != other.capsuleRadius) return false
         if (vertices != null) {
             if (other.vertices == null) return false
             if (!vertices.contentEquals(other.vertices)) return false
@@ -190,6 +196,7 @@ public data class GeometryData(
         result = 31 * result + (indices?.contentHashCode() ?: 0)
         result = 31 * result + (normals?.contentHashCode() ?: 0)
         result = 31 * result + (uvs?.contentHashCode() ?: 0)
+        result = 31 * result + capsuleRadius.hashCode()
         return result
     }
 }
@@ -201,7 +208,7 @@ public enum class GeometryType {
     /** Unit cube (1x1x1), centered at origin */
     CUBE,
 
-    /** Unit sphere (radius 1), centered at origin */
+    /** Unit sphere (diameter 1, radius 0.5), centered at origin */
     SPHERE,
 
     /** Plane (1x1), facing up, centered at origin */
@@ -210,7 +217,7 @@ public enum class GeometryType {
     /** Cylinder (radius 0.5, height 1), centered at origin */
     CYLINDER,
 
-    /** Capsule (radius 0.5, height 1), centered at origin */
+    /** Capsule of total height 1 with cap radius [GeometryData.capsuleRadius], centered at origin */
     CAPSULE,
 
     /** Custom mesh with provided vertices/indices */

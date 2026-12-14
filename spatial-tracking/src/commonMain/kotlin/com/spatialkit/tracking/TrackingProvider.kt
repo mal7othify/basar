@@ -66,11 +66,22 @@ public interface TrackingProvider {
     ): HitTestResult?
 
     /**
-     * Creates a world anchor at [pose] and returns its id, or null when the
-     * platform refused (no tracking, anchor limit). Anchor states are
-     * reported every frame via [TrackingFrame.anchors].
+     * Creates an anchor at [pose] and returns its id, or null when the
+     * platform refused (not tracking yet, anchor limit). Refusal while
+     * tracking is still establishing is expected; callers retry on a later
+     * frame, so implementations should not log it as an error.
+     *
+     * When [planeId] names a detected plane ([DetectedPlane.id]), the anchor
+     * is attached to it — plane-attached anchors follow the plane's
+     * refinement and track more stably than free-space ones. An unknown
+     * [planeId] falls back to a free-space anchor.
+     *
+     * Anchor states are reported every frame via [TrackingFrame.anchors].
      */
-    public fun createAnchor(pose: Pose): String?
+    public fun createAnchor(
+        pose: Pose,
+        planeId: String? = null,
+    ): String?
 
     /** Removes a previously created anchor. Unknown ids are ignored. */
     public fun removeAnchor(anchorId: String)

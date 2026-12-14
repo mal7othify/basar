@@ -1,6 +1,8 @@
 package com.spatialkit.compose
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.os.Build
 import android.view.Surface
 import androidx.compose.runtime.Composable
@@ -14,7 +16,6 @@ import com.spatialkit.render.filament.FilamentRenderer
 import com.spatialkit.render.filament.FilamentSurfaceHost
 import com.spatialkit.scene.SpatialSession2
 import com.spatialkit.tracking.arcore.ARCoreTrackingProvider
-import com.spatialkit.tracking.arcore.findActivity
 
 /**
  * Android v2 stack: shared-EGL Filament renderer + ARCore tracking-only
@@ -94,3 +95,13 @@ private fun Context.displayRotation(): Int =
         (getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager)
             .defaultDisplay.rotation
     }
+
+/** The [Activity] behind a possibly wrapped context, or null. */
+private fun Context.findActivity(): Activity? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return null
+}
