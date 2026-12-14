@@ -4,10 +4,98 @@ All notable changes to the `com.spatialkit` (Basar) library modules are document
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/) once `1.0.0` ships.
-Before that, minor versions may contain breaking API changes (tracked by the
-binary-compatibility validator dumps in each module's `api/` directory).
+Before that, minor versions may contain breaking API changes. (The
+binary-compatibility validator and its `api/` dumps are suspended on the v2
+branch, where every milestone intentionally breaks the unreleased API; they
+return at R8.)
 
-## [Unreleased]
+## [Unreleased] — v2 realism rewrite (branch `v2-realism`)
+
+### Changed (architecture)
+- The merged v1 `SpatialEngine` (tracking + rendering per platform) is split
+  into `TrackingProvider` (`spatial-tracking`, per-platform, thin) and
+  `SceneRenderer` (`spatial-render`, one Filament implementation in
+  `spatial-render-filament`). `SpatialRuntime2` composes them per vsync;
+  `SpatialSession2` / `SpatialView2` run the v1 programming model on top.
+  The `SceneData` payload family moved to `spatial-render`; `spatial-engine`
+  re-exports it as typealiases so v1 code still compiles.
+- **Web tier parked**: `spatial-engine-webxr` and `spatial-engine-preview`
+  are off the Gradle build (kept in the tree); js targets removed from the
+  library modules and the demo app. The KMP template `shared` / `server`
+  modules, `server.js` and the npm lockfiles/pins are gone.
+- `spatial-compose` on Android now depends on `spatial-render-filament` and
+  `spatial-tracking-arcore` (SpatialView2 is opinionated about its runtime).
+- Filament pinned to 1.74.0 across Maven, the iOS release archive and `matc`;
+  compiled `.filamat` materials are checked in once (Android asset dir).
+
+### Added (v2, Android device-validated)
+- R1: AR camera background through Filament; ARCore uses
+  `UpdateMode.LATEST_CAMERA_IMAGE` so the vsync thread never blocks on the
+  30 fps camera.
+- R4: HDR image-based lighting from ARCore's ENVIRONMENTAL_HDR estimate
+  (spherical harmonics → IndirectLight, ~1 Hz reflections cubemap, main
+  light → sun) and renderer-side animated glTF (`AnimatedModelNode`,
+  `gltfModel {}` DSL, `AnimationState`).
+- R5: per-pixel depth occlusion via a depth-writing camera background
+  (`TrackingConfig.depth`) and real shadow maps with plane shadow catchers.
+- `SpatialSession2.resume()`; `SpatialView2` pauses/resumes the AR session
+  with the hosting lifecycle and reports `EngineError.NotSupported` on
+  platforms without a v2 runtime (iOS until R2, desktop).
+- `TrackingUnavailableException` (spatial-tracking): typed initialization
+  failures (device unsupported, install requested/required/declined,
+  permission denied). The ARCore provider resolves `UNKNOWN_CHECKING`,
+  launches the Play Store install flow on the host Activity (hello_ar
+  pattern) and `SpatialView2` retries the start when the app resumes,
+  mapping the other reasons to `EngineError.NotSupported` /
+  `PermissionDenied` / `InitializationFailed`.
+- `SpatialSession2.occlusionActive`: the effective occlusion answer
+  (renderer capability + provider depth + `TrackingConfig.depth`).
+- `LightEstimate.NOMINAL_MAIN_LIGHT_LUX` (spatial-tracking) and
+  `Matrix4.trs(…, destination)` / `Matrix4.copyInto` (allocation-free).
+
+### Fixed
+- `SpatialAnimator` no longer writes node transforms from the calling thread
+  when an animation starts; the first write happens in `update()` on the
+  frame thread (the documented update model). `update()` allocates nothing
+  in the steady state.
+- ARCore depth copies reuse two alternating direct buffers instead of
+  allocating one per frame.
+- Demo: camera permission denial is handled (rationale, Settings deep link
+  after "Don't ask again", re-check on resume).
+- Orphan `src/jsMain` actuals in `spatial-compose`, `spatial-engine` and
+  `spatial-scene` (no js target since the web tier was parked) are deleted.
+- v1 ARKit engine samples the ARFrame on a wall-clock interval (250 ms)
+  instead of every 60 render ticks (1 s at 60 fps, 0.5 s at 120 Hz).
+- `SpatialView` / `SpatialView2` callbacks (`onFrame`, `onError`,
+  `onSessionReady`) now always invoke the latest lambdas instead of the ones
+  captured at first start.
+- Scene lookups (`findNodeById`, `getAllNodes`) take the scene lock; they
+  raced structural mutations from another thread.
+- Anchored DSL content (`anchorToPlane { … }`) is hidden until the anchor
+  tracks and while it is lost, instead of rendering at its raw offset.
+- v2 → v1 light bridge reported the main light in lux where v1 promises a
+  normalized value (1.0 ≈ nominal).
+- Filament sync: hiding a group no longer destroys and re-uploads its
+  subtree; `castsShadow` on a group now applies to the subtree; no
+  per-frame matrix allocations; debug logging removed.
+- Filament renderer: idempotent `dispose()`, all calls are no-ops after
+  disposal, and surface callbacks ignore a disposed renderer (native
+  use-after-free window). Native resources created in `remember {}` are
+  released if the composition is abandoned.
+- iOS Filament renderer reports `supportsIbl = false`, `supportsShadows =
+  false` (R0 truth) instead of advertising unimplemented features.
+- v1 ARCore engine: hit tests filtered to trustworthy geometry (the fix v2
+  already had), anchors detached when their requests leave the scene, 32-bit
+  indices honored, unit sphere radius 0.5 like every other renderer.
+- v1 iOS surface no longer re-enables SceneKit automatic lighting after the
+  engine installs its explicit light rig.
+- Release workflow derives the version from the tag and runs the test gate;
+  the four new modules have POM metadata; CI builds the v2 modules and runs
+  on `v2-realism`.
+- Solar System demo rebuilt its scene on every status change (unstable
+  `Vec3` capture) and lost the moon.
+
+## [Unreleased — v1 line, as of M12]
 
 ### Added (M12.3 — anchor persistence; WebXR-only, device validation pending)
 - Anchor persistence across sessions behind new

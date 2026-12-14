@@ -89,4 +89,33 @@ class AnchorScopeTest {
         assertEquals(4f, cube.position.x, 0.001f)
         assertEquals(1f, cube.position.y, 0.001f)
     }
+
+    @Test
+    fun anchoredContentIsHiddenUntilTheAnchorTracksAndWhileLost() {
+        val scene =
+            spatialScene {
+                anchorAtPosition(Vec3(5f, 0f, 0f), id = "anchor") {
+                    cube(id = "cube") { position = Vec3(0f, 1f, 0f) }
+                    group(id = "grp") { sphere(id = "inner") }
+                }
+            }
+        val anchor = scene.getAnchor("anchor")!!
+        val cube = scene.findNodeById("cube")!!
+        val group = scene.findNodeById("grp")!!
+
+        // Added to the scene, but not rendered at the raw offset from origin
+        assertEquals(false, cube.visible)
+        assertEquals(false, group.visible)
+
+        anchor.update(trackingState("anchor", Vec3(5f, 0f, 0f)))
+        assertEquals(true, cube.visible)
+        assertEquals(true, group.visible)
+        assertEquals(5f, cube.position.x, 0.001f)
+
+        anchor.update(lostState("anchor"))
+        assertEquals(false, cube.visible)
+
+        anchor.update(trackingState("anchor", Vec3(5f, 0f, 0f)))
+        assertEquals(true, cube.visible)
+    }
 }

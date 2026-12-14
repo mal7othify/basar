@@ -110,6 +110,12 @@ public data class Transform(
      * Combines this transform with another transform.
      * This is useful for parent-child transform hierarchies.
      *
+     * **Exact only when this transform's scale is uniform.** A T·R·S triple
+     * cannot represent the shear that a rotated child under a non-uniform
+     * parent scale produces; scales are multiplied component-wise instead.
+     * Use [toMatrix] and matrix multiplication when exact composition under
+     * non-uniform scale matters (the scene raycaster and bounds code do).
+     *
      * @param other The child transform to combine
      * @return A new combined transform
      */
@@ -127,6 +133,11 @@ public data class Transform(
 
     /**
      * Returns the inverse of this transform.
+     *
+     * **Exact only when [scale] is uniform** (or [rotation] is identity):
+     * the true inverse S⁻¹·R⁻¹·T⁻¹ is not a T·R·S triple when scale is
+     * non-uniform and a rotation is present. For the general case invert
+     * [toMatrix] instead.
      *
      * @return A new inverted transform
      */

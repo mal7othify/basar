@@ -57,6 +57,17 @@ public class Matrix4 private constructor(
     public fun toFloatArray(): FloatArray = m.copyOf()
 
     /**
+     * Copies the 16 elements (column-major) into [destination] starting at
+     * [destinationOffset], without allocating.
+     */
+    public fun copyInto(
+        destination: FloatArray,
+        destinationOffset: Int = 0,
+    ) {
+        m.copyInto(destination, destinationOffset, 0, 16)
+    }
+
+    /**
      * Multiplies this matrix by another matrix.
      *
      * @param other The matrix to multiply with
@@ -520,6 +531,54 @@ public class Matrix4 private constructor(
             translation: Vec3,
             rotation: Quaternion,
             scale: Vec3,
-        ): Matrix4 = translation(translation) * rotation(rotation) * scale(scale)
+        ): Matrix4 {
+            val out = FloatArray(16)
+            trs(translation, rotation, scale, out)
+            return of(out)
+        }
+
+        /**
+         * Writes the T·R·S matrix into [destination] (column-major, 16
+         * floats from [offset]) without allocating — for per-frame use on
+         * the render path. Equivalent to `translation(t) * rotation(r) *
+         * scale(s)`: each rotation column is scaled by the matching scale
+         * component and the last column holds the translation.
+         */
+        public fun trs(
+            translation: Vec3,
+            rotation: Quaternion,
+            scale: Vec3,
+            destination: FloatArray,
+            offset: Int = 0,
+        ) {
+            val q = rotation.normalized()
+            val xx = q.x * q.x
+            val yy = q.y * q.y
+            val zz = q.z * q.z
+            val xy = q.x * q.y
+            val xz = q.x * q.z
+            val yz = q.y * q.z
+            val wx = q.w * q.x
+            val wy = q.w * q.y
+            val wz = q.w * q.z
+            val d = destination
+            val o = offset
+            d[o + 0] = (1f - 2f * (yy + zz)) * scale.x
+            d[o + 1] = (2f * (xy + wz)) * scale.x
+            d[o + 2] = (2f * (xz - wy)) * scale.x
+            d[o + 3] = 0f
+            d[o + 4] = (2f * (xy - wz)) * scale.y
+            d[o + 5] = (1f - 2f * (xx + zz)) * scale.y
+            d[o + 6] = (2f * (yz + wx)) * scale.y
+            d[o + 7] = 0f
+            d[o + 8] = (2f * (xz + wy)) * scale.z
+            d[o + 9] = (2f * (yz - wx)) * scale.z
+            d[o + 10] = (1f - 2f * (xx + yy)) * scale.z
+            d[o + 11] = 0f
+            d[o + 12] = translation.x
+            d[o + 13] = translation.y
+            d[o + 14] = translation.z
+            d[o + 15] = 1f
+        }
     }
 }

@@ -19,6 +19,13 @@ if [[ -z "$DEVICE" ]]; then
 fi
 echo "==> Building for device $DEVICE"
 
+# The Xcode project links native/filament-bridge/dist/FilamentBridge.xcframework,
+# which is a build output (gitignored): a fresh clone has to produce it once.
+if [[ ! -d native/filament-bridge/dist/FilamentBridge.xcframework ]]; then
+    echo "==> FilamentBridge.xcframework missing — building it (scripts/build-filament-bridge.sh)"
+    scripts/build-filament-bridge.sh
+fi
+
 DERIVED=iosApp/build/device
 xcodebuild \
     -project iosApp/iosApp.xcodeproj \

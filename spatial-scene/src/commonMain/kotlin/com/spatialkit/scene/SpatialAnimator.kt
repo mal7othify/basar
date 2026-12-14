@@ -12,6 +12,14 @@ import kotlin.math.sin
  * Provides a simple but functional animation API for animating node transforms.
  * Animations are updated each frame by calling update(deltaTime).
  *
+ * ## Threading
+ *
+ * Node transforms are written **only inside [update]**, so drive it from the
+ * frame callback and node state stays frame-thread-only (the library's
+ * update model). The `animate*` and `cancel*` methods only enqueue and may be
+ * called from any thread (e.g. a tap handler); the first write to the node
+ * happens on the next [update].
+ *
  * Usage:
  * ```kotlin
  * val animator = SpatialAnimator()
@@ -36,6 +44,10 @@ public class SpatialAnimator {
     private val activeAnimations = mutableListOf<Animation>()
     private val lock = SpatialLock()
 
+    // Per-tick copy of the active list, reused so update() allocates nothing
+    // on the frame thread in the steady state. Touched only by update().
+    private val updateScratch = ArrayList<Animation>()
+
     /**
      * Animate a node's position.
      *
@@ -55,7 +67,6 @@ public class SpatialAnimator {
         easing: Easing = Easing.Linear,
         onComplete: (() -> Unit)? = null,
     ): Animation {
-        node.position = from
         val animation =
             PositionAnimation(
                 node = node,
@@ -88,7 +99,6 @@ public class SpatialAnimator {
         easing: Easing = Easing.Linear,
         onComplete: (() -> Unit)? = null,
     ): Animation {
-        node.rotation = from
         val animation =
             RotationAnimation(
                 node = node,
@@ -121,7 +131,6 @@ public class SpatialAnimator {
         easing: Easing = Easing.Linear,
         onComplete: (() -> Unit)? = null,
     ): Animation {
-        node.scale = from
         val animation =
             ScaleAnimation(
                 node = node,
@@ -147,15 +156,20 @@ public class SpatialAnimator {
      * @param deltaTime Time elapsed since last frame in seconds
      */
     public fun update(deltaTime: Float) {
-        val snapshot = lock.withLock { if (activeAnimations.isEmpty()) return else activeAnimations.toList() }
+        lock.withLock {
+            if (activeAnimations.isEmpty()) return
+            updateScratch.clear()
+            updateScratch.addAll(activeAnimations)
+        }
 
         var completed: MutableList<Animation>? = null
-        for (animation in snapshot) {
+        for (animation in updateScratch) {
             animation.update(deltaTime)
             if (animation.isComplete) {
                 (completed ?: mutableListOf<Animation>().also { completed = it }).add(animation)
             }
         }
+        updateScratch.clear()
 
         completed?.let { done ->
             lock.withLock { activeAnimations.removeAll(done) }
@@ -199,8 +213,9 @@ public sealed class Animation {
     public val isComplete: Boolean
         get() = elapsedTime >= duration
 
+    /** Progress in 0..1; a zero (or negative) duration completes immediately. */
     public val progress: Float
-        get() = (elapsedTime / duration).coerceIn(0f, 1f)
+        get() = if (duration > 0f) (elapsedTime / duration).coerceIn(0f, 1f) else 1f
 
     internal abstract fun update(deltaTime: Float)
 }

@@ -1,6 +1,8 @@
 name: Release
 
-# Publishes the spatial-* artifacts when a version tag is pushed.
+# Publishes the spatial-* artifacts when a version tag is pushed. The
+# artifact version is derived from the tag (v1.2.3 → 1.2.3), overriding the
+# -SNAPSHOT VERSION_NAME in gradle.properties.
 # Requires repository secrets:
 #   MAVEN_CENTRAL_USERNAME / MAVEN_CENTRAL_PASSWORD — Central Portal token
 #   SIGNING_KEY / SIGNING_KEY_PASSWORD — in-memory GPG key (ASCII-armored)
@@ -23,9 +25,22 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Derive version from tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          case "$VERSION" in
+            *-SNAPSHOT) echo "Refusing to release a -SNAPSHOT version ($VERSION)"; exit 1 ;;
+          esac
+          echo "VERSION_NAME=$VERSION" >> "$GITHUB_ENV"
+          echo "Releasing $VERSION"
+
+      - name: Test gate
+        run: ./gradlew --max-workers=3 --stacktrace allTests ktlintCheck
+
       - name: Publish
         run: >
           ./gradlew publishAndReleaseToMavenCentral
+          -PVERSION_NAME=${{ env.VERSION_NAME }}
           -PRELEASE_SIGNING_ENABLED=true
           --no-configuration-cache
           --stacktrace

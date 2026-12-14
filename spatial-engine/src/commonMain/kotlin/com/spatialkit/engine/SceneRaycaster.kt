@@ -1,5 +1,6 @@
 package com.spatialkit.engine
 
+import com.spatialkit.render.SceneNode
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -72,6 +73,10 @@ public object SceneRaycaster {
                 }
 
                 is SceneNode.Mesh -> intersectGeometry(node, localOrigin, localDirection)
+
+                // Renderer-loaded glTF (v2 R3+): no CPU-side triangles to
+                // intersect; model picking is a v2 concern (R6).
+                is SceneNode.Model -> null
             } ?: return null
 
         // Lift the hit back into the caller's space. Normals transform by the
@@ -113,13 +118,7 @@ public object SceneRaycaster {
                 GeometryType.SPHERE -> intersectSphere(origin, direction)
                 GeometryType.PLANE -> intersectPlane(origin, direction)
                 GeometryType.CYLINDER -> intersectCylinder(origin, direction)
-                // Approximated as the union of the unit cylinder and unit
-                // sphere — close enough for picking
-                GeometryType.CAPSULE ->
-                    closest(
-                        intersectCylinder(origin, direction),
-                        intersectSphere(origin, direction),
-                    )
+                GeometryType.CAPSULE -> intersectCapsule(origin, direction, mesh.geometry.capsuleRadius)
 
                 GeometryType.CUSTOM_MESH -> intersectTriangles(mesh.geometry, origin, direction)
             } ?: return null
@@ -237,6 +236,50 @@ public object SceneRaycaster {
         // Planes render double-sided; face the ray
         val normal = if (origin.y >= 0f) Vec3(0f, 1f, 0f) else Vec3(0f, -1f, 0f)
         return Hit(t, position, normal)
+    }
+
+    /**
+     * Unit-height capsule with cap radius [radius]: a side wall of half-height
+     * `0.5 - radius` closed by two hemispheres (exact, not approximated).
+     */
+    private fun intersectCapsule(
+        origin: Vec3,
+        direction: Vec3,
+        radius: Float,
+    ): Hit? {
+        val r = radius.coerceIn(1e-4f, 0.5f)
+        val halfWall = 0.5f - r
+        var best: Hit? = null
+
+        val a = direction.x * direction.x + direction.z * direction.z
+        if (a > EPSILON * EPSILON) {
+            val b = 2f * (origin.x * direction.x + origin.z * direction.z)
+            val c = origin.x * origin.x + origin.z * origin.z - r * r
+            val discriminant = b * b - 4f * a * c
+            if (discriminant >= 0f) {
+                val t = (-b - sqrt(discriminant)) / (2f * a)
+                if (t >= 0f) {
+                    val p = origin + direction * t
+                    if (abs(p.y) <= halfWall) best = Hit(t, p, Vec3(p.x, 0f, p.z).normalized())
+                }
+            }
+        }
+        for (capY in floatArrayOf(halfWall, -halfWall)) {
+            val center = Vec3(0f, capY, 0f)
+            val oc = origin - center
+            val qa = direction.dot(direction)
+            val qb = 2f * oc.dot(direction)
+            val qc = oc.dot(oc) - r * r
+            val discriminant = qb * qb - 4f * qa * qc
+            if (discriminant < 0f) continue
+            val t = (-qb - sqrt(discriminant)) / (2f * qa)
+            if (t < 0f) continue
+            val p = origin + direction * t
+            // Only the outer hemisphere belongs to the capsule surface.
+            if ((capY > 0f && p.y < capY) || (capY < 0f && p.y > capY)) continue
+            best = closest(best, Hit(t, p, (p - center).normalized()))
+        }
+        return best
     }
 
     private fun intersectCylinder(

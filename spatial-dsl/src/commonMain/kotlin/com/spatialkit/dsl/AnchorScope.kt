@@ -3,6 +3,7 @@ package com.spatialkit.dsl
 import com.spatialkit.core.math.Quaternion
 import com.spatialkit.core.math.Vec3
 import com.spatialkit.core.types.Color
+import com.spatialkit.scene.AnimatedModelNode
 import com.spatialkit.scene.CubeNode
 import com.spatialkit.scene.GltfModel
 import com.spatialkit.scene.GroupNode
@@ -19,6 +20,10 @@ import com.spatialkit.scene.SphereNode
  * position/rotation set at creation time are treated as offsets from the
  * anchor's pose. Whenever tracking (re)starts, nodes are repositioned from
  * those stored offsets — losing and regaining tracking does not accumulate.
+ *
+ * Nodes are added to the scene immediately but stay **hidden** until the
+ * anchor reports TRACKING, and are hidden again while it is LOST/PAUSED, so
+ * anchored content never renders at its raw offset from the world origin.
  */
 @SpatialDsl
 public class AnchorScope(
@@ -46,12 +51,24 @@ public class AnchorScope(
             anchoredNodes.forEach { entry ->
                 entry.node.position = pose.position + (pose.rotation * entry.position)
                 entry.node.rotation = pose.rotation * entry.rotation
+                entry.node.visible = true
             }
+        }
+        anchor.onLost {
+            anchoredNodes.forEach { entry -> entry.node.visible = false }
         }
     }
 
     private fun <T : SpatialNode> register(node: T): T {
         anchoredNodes.add(AnchorOffset(node, node.position, node.rotation))
+        if (anchor.isTracking) {
+            anchor.pose?.let { pose ->
+                node.position = pose.position + (pose.rotation * node.position)
+                node.rotation = pose.rotation * node.rotation
+            }
+        } else {
+            node.visible = false
+        }
         scene.add(node)
         return node
     }
@@ -86,6 +103,17 @@ public class AnchorScope(
         id: String = SpatialNode.generateId(),
         configure: ModelNode.() -> Unit = {},
     ): ModelNode = register(ModelNode(model, id).apply(configure))
+
+    /**
+     * Places a renderer-loaded glTF binary anchored to this spatial anchor.
+     *
+     * See [SpatialSceneScope.gltfModel] for semantics.
+     */
+    public fun gltfModel(
+        glb: ByteArray,
+        id: String = SpatialNode.generateId(),
+        configure: AnimatedModelNode.() -> Unit = {},
+    ): AnimatedModelNode = register(AnimatedModelNode(glb, id).apply(configure))
 
     /**
      * Creates a group node anchored to this spatial anchor.

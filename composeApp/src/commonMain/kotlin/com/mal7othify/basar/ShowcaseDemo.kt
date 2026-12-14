@@ -8,24 +8,26 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import com.spatialkit.compose.SpatialView
+import com.mal7othify.basar.resources.Res
+import com.spatialkit.compose.SpatialView2
 import com.spatialkit.core.math.Quaternion
 import com.spatialkit.core.math.Vec3
 import com.spatialkit.core.math.cm
 import com.spatialkit.core.math.degrees
 import com.spatialkit.dsl.rgb
 import com.spatialkit.dsl.vec3
-import com.spatialkit.engine.EngineConfig
 import com.spatialkit.engine.GeometryData
 import com.spatialkit.engine.GeometryType
-import com.spatialkit.engine.SessionMode
+import com.spatialkit.render.AnimationState
+import com.spatialkit.scene.AnimatedModelNode
 import com.spatialkit.scene.Easing
 import com.spatialkit.scene.GltfLoader
 import com.spatialkit.scene.GltfModel
 import com.spatialkit.scene.SpatialAnimator
 import com.spatialkit.scene.SpatialNode
-import com.spatialkit.scene.SpatialSession
+import com.spatialkit.scene.SpatialSession2
 import com.spatialkit.scene.loadGltf
+import com.spatialkit.tracking.TrackingConfig
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -61,6 +63,29 @@ fun ShowcaseDemo(onBack: () -> Unit) {
         crateModel = loadGltf(createCrateGltf().encodeToByteArray())
     }
     val crate = crateModel
+
+    // R4: a renderer-animated skinned character (gltfio Animator). Bytes
+    // load async; the node is added once the session runs — structural
+    // scene ops are synchronized, so adding from a coroutine is fine.
+    var walkerGlb by remember { mutableStateOf<ByteArray?>(null) }
+    LaunchedEffect(Unit) {
+        walkerGlb = Res.readBytes("files/CesiumMan.glb")
+    }
+    var session by remember { mutableStateOf<SpatialSession2?>(null) }
+    LaunchedEffect(session, walkerGlb) {
+        val s = session ?: return@LaunchedEffect
+        val glb = walkerGlb ?: return@LaunchedEffect
+        if (s.scene.findNodeById("walker") == null) {
+            s.scene.add(
+                AnimatedModelNode(glb, id = "walker").apply {
+                    position = Vec3(0.55f, 0f, -0.6f)
+                    scale = Vec3(0.25f, 0.25f, 0.25f)
+                    animation = AnimationState(clip = 0, loop = true)
+                    castsShadow = true // R5: real shadow-map shadow
+                },
+            )
+        }
+    }
 
     val animator = remember { SpatialAnimator() }
 
@@ -105,15 +130,16 @@ fun ShowcaseDemo(onBack: () -> Unit) {
         }
 
     DemoScaffold(screen = DemoScreen.SHOWCASE, status = status, onBack = onBack) {
-        SpatialView(
+        SpatialView2(
             modifier = Modifier.fillMaxSize(),
-            mode = SessionMode.AR,
+            // R5: depth images enable per-pixel occlusion on Depth devices.
+            config = TrackingConfig(depth = true),
             // M9: light estimation is on by default; depth occlusion is
             // opt-in (real-world geometry hides virtual content where
             // supportsDepthOcclusion — currently ARCore Depth devices)
-            config = EngineConfig(preferredMode = SessionMode.AR, enableDepthOcclusion = true),
             onSessionReady = { spatialSession ->
                 sessionReady = true
+                session = spatialSession
 
                 // M8: taps that hit no interactive node place a crate on
                 // the tapped real-world surface. Runs on the render
@@ -129,6 +155,7 @@ fun ShowcaseDemo(onBack: () -> Unit) {
                                 "${hit.position.y.round2()}, ${hit.position.z.round2()}) — " +
                                 "drag / pinch / twist it"
                         }
+
                         hit == null ->
                             lastTapInfo =
                                 if (planeCount == 0) {
@@ -136,6 +163,7 @@ fun ShowcaseDemo(onBack: () -> Unit) {
                                 } else {
                                     "Missed the detected surface — aim at it and tap again"
                                 }
+
                         else -> lastTapInfo = "Model still loading..."
                     }
                 }
@@ -391,7 +419,7 @@ fun ShowcaseDemo(onBack: () -> Unit) {
  * the user's dragging. (A production app would re-anchor when a drag ends.)
  */
 private fun placeCrate(
-    session: SpatialSession,
+    session: SpatialSession2,
     model: GltfModel,
     position: Vec3,
     bounce: (SpatialNode) -> Unit,

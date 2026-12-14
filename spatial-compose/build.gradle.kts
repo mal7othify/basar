@@ -23,9 +23,7 @@ kotlin {
 
     jvm()
 
-    js(IR) {
-        browser()
-    }
+    // v2: js target removed with the WebXR/preview engines (revisit post-R8).
 
     sourceSets {
         commonMain.dependencies {
@@ -35,6 +33,8 @@ kotlin {
             api(compose.ui)
             api(compose.animation)
             implementation(compose.foundation)
+            // Lifecycle pause/resume of the AR session (LocalLifecycleOwner)
+            implementation(libs.androidx.lifecycle.runtimeCompose)
 
             // api: SpatialView exposes SpatialSceneScope, SessionMode, EngineConfig,
             // SpatialSession, FrameData, EngineError
@@ -44,21 +44,19 @@ kotlin {
             api(project(":spatial-core"))
         }
 
-        // No Android engine dependency on purpose: ARCore needs a Context the
-        // library can't supply, and bundling it would force it on every consumer.
-        // Apps provide an engine via SpatialView's `engine` parameter or
-        // LocalSpatialEngine (see spatial-engine-arcore).
+        // v1 note: no Android *engine* dependency on purpose — apps provide
+        // one via SpatialView's `engine` parameter or LocalSpatialEngine.
+        // v2 (SpatialView2) is deliberately opinionated instead: one
+        // Filament renderer + the platform tracking adapter, created from
+        // the composition's Context.
+        androidMain.dependencies {
+            implementation(project(":spatial-render-filament"))
+            implementation(project(":spatial-tracking-arcore"))
+        }
 
         iosMain.dependencies {
             // ARKit engine for iOS
             implementation(project(":spatial-engine-arkit"))
-        }
-
-        jsMain.dependencies {
-            // WebXR engine for JavaScript/Browser
-            implementation(project(":spatial-engine-webxr"))
-            // Non-XR preview fallback for browsers without immersive XR (M10)
-            implementation(project(":spatial-engine-preview"))
         }
 
         commonTest.dependencies {

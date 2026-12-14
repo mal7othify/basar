@@ -9,9 +9,11 @@ import com.google.ar.core.AugmentedImage
 import com.google.ar.core.AugmentedImageDatabase
 import com.google.ar.core.Camera
 import com.google.ar.core.Config
+import com.google.ar.core.DepthPoint
 import com.google.ar.core.Frame
 import com.google.ar.core.HitResult
 import com.google.ar.core.Plane
+import com.google.ar.core.Point
 import com.google.ar.core.Pose
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
@@ -25,7 +27,6 @@ import com.spatialkit.core.log.SpatialLog
 import com.spatialkit.engine.AnchorRequest
 import com.spatialkit.engine.AnchorState
 import com.spatialkit.engine.AnchorStatus
-import com.spatialkit.engine.AnchorType
 import com.spatialkit.engine.DetectedPlane
 import com.spatialkit.engine.EngineCapabilities
 import com.spatialkit.engine.EngineConfig
@@ -44,6 +45,7 @@ import com.spatialkit.engine.SpatialEngine
 import com.spatialkit.engine.TrackedImage
 import com.spatialkit.engine.TrackedImageStatus
 import com.spatialkit.engine.Vec3
+import com.spatialkit.render.AnchorType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -318,9 +320,22 @@ public class ARCoreEngine(
     override fun submitScene(scene: SceneData) {
         currentScene = scene
 
-        // Process anchor requests
+        // Process anchor requests, and detach anchors whose requests left
+        // the scene so the ARCore anchor set tracks the scene's (unbounded
+        // growth otherwise).
         scene.anchors.forEach { anchorRequest ->
             createAnchor(anchorRequest)
+        }
+        if (anchorMap.size > scene.anchors.size) {
+            val requested = scene.anchors.mapTo(HashSet()) { it.id }
+            val iterator = anchorMap.entries.iterator()
+            while (iterator.hasNext()) {
+                val (id, anchor) = iterator.next()
+                if (id !in requested) {
+                    anchor.detach()
+                    iterator.remove()
+                }
+            }
         }
 
         // Update Filament scene
@@ -345,7 +360,19 @@ public class ARCoreEngine(
                 SpatialLog.debug(TAG) { "hitTest on superseded frame rejected: ${e.message}" }
                 return null
             }
-        val hit: HitResult = hits.firstOrNull() ?: return null
+        // Accept only trustworthy geometry (the hello_ar filter): plane hits
+        // inside the detected polygon, depth-map hits and surface-normal
+        // oriented feature points. Raw results include hits on the infinite
+        // extension of planes — a miss can "hit" many meters away.
+        val hit: HitResult =
+            hits.firstOrNull { h ->
+                when (val trackable = h.trackable) {
+                    is Plane -> trackable.isPoseInPolygon(h.hitPose)
+                    is DepthPoint -> true
+                    is Point -> trackable.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
+                    else -> false
+                }
+            } ?: return null
 
         val pose: Pose = hit.hitPose
         val plane = hit.trackable as? Plane

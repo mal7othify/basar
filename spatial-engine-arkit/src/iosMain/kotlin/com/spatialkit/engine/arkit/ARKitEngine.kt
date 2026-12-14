@@ -8,7 +8,6 @@ import com.spatialkit.engine.Aabb
 import com.spatialkit.engine.AnchorRequest
 import com.spatialkit.engine.AnchorState
 import com.spatialkit.engine.AnchorStatus
-import com.spatialkit.engine.AnchorType
 import com.spatialkit.engine.DetectedPlane
 import com.spatialkit.engine.EngineCapabilities
 import com.spatialkit.engine.EngineConfig
@@ -25,7 +24,6 @@ import com.spatialkit.engine.Pose
 import com.spatialkit.engine.RaycastResult
 import com.spatialkit.engine.SceneBounds
 import com.spatialkit.engine.SceneData
-import com.spatialkit.engine.SceneNode
 import com.spatialkit.engine.SessionMode
 import com.spatialkit.engine.SpatialEngine
 import com.spatialkit.engine.TextureData
@@ -36,6 +34,8 @@ import com.spatialkit.engine.TrackedImage
 import com.spatialkit.engine.TrackedImageStatus
 import com.spatialkit.engine.TrackingState
 import com.spatialkit.engine.generateVertexNormals
+import com.spatialkit.render.AnchorType
+import com.spatialkit.render.SceneNode
 import kotlinx.cinterop.CValue
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.FloatVar
@@ -84,6 +84,7 @@ import platform.CoreGraphics.CGRect
 import platform.CoreGraphics.CGSize
 import platform.CoreGraphics.CGSizeMake
 import platform.Foundation.NSData
+import platform.Foundation.NSError
 import platform.Foundation.NSNumber
 import platform.Foundation.dataWithBytes
 import platform.Foundation.numberWithFloat
@@ -153,6 +154,24 @@ private class ARViewDelegate(
     ) {
         engine.onRenderTick()
     }
+
+    // ARSessionObserver (inherited by ARSCNViewDelegate): without these the
+    // engine would stay in Running forever after a camera-permission denial,
+    // an unsupported configuration or a backgrounding interruption.
+    override fun session(
+        session: ARSession,
+        didFailWithError: NSError,
+    ) {
+        engine.onSessionFailed(didFailWithError)
+    }
+
+    override fun sessionWasInterrupted(session: ARSession) {
+        engine.onSessionInterrupted(true)
+    }
+
+    override fun sessionInterruptionEnded(session: ARSession) {
+        engine.onSessionInterrupted(false)
+    }
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -214,6 +233,26 @@ public class ARKitEngine : SpatialEngine {
 
     private val _state = MutableStateFlow<EngineState>(EngineState.Uninitialized)
     override val state: StateFlow<EngineState> = _state.asStateFlow()
+
+    /** True while ARKit reports the session interrupted (app backgrounded, etc.). */
+    private var sessionInterrupted = false
+
+    internal fun onSessionFailed(error: NSError) {
+        // ARErrorCodeCameraUnauthorized = 103; ARErrorCodeUnsupportedConfiguration = 100.
+        val engineError =
+            when (error.code.toInt()) {
+                103 -> EngineError.PermissionDenied
+                100 -> EngineError.NotSupported
+                else -> EngineError.SessionFailed("ARKit session failed: ${error.localizedDescription}")
+            }
+        SpatialLog.warn(TAG) { "ARKit session failed (code ${error.code}): ${error.localizedDescription}" }
+        _state.value = EngineState.Error(engineError)
+    }
+
+    internal fun onSessionInterrupted(interrupted: Boolean) {
+        sessionInterrupted = interrupted
+        SpatialLog.debug(TAG) { if (interrupted) "ARKit session interrupted" else "ARKit session interruption ended" }
+    }
 
     override val capabilities: EngineCapabilities
         get() =
@@ -479,7 +518,7 @@ public class ARKitEngine : SpatialEngine {
         val viewMatrix: FloatArray,
     )
 
-    private var tickCount = 0L
+    private var lastFrameSampleTime = 0L
     private var sampledFrameInfo: SampledFrameInfo? = null
 
     /**
@@ -509,14 +548,14 @@ public class ARKitEngine : SpatialEngine {
             }
         lastFrameTime = currentTime
 
-        if (sampledFrameInfo == null || tickCount % FRAME_SAMPLE_INTERVAL == 0L) {
+        if (sampledFrameInfo == null || currentTime - lastFrameSampleTime >= FRAME_SAMPLE_INTERVAL_MS) {
+            lastFrameSampleTime = currentTime
             autoreleasepool {
                 arSession?.currentFrame?.let { frame ->
                     sampledFrameInfo = sampleFrameInfo(frame)
                 }
             }
         }
-        tickCount++
 
         val info = sampledFrameInfo ?: return
         val cameraPose = currentCameraPose() ?: return
@@ -1093,6 +1132,8 @@ public class ARKitEngine : SpatialEngine {
             when (node) {
                 is SceneNode.Mesh -> node.material.baseColorTexture?.let { ids.add(it.id) }
                 is SceneNode.Group -> collectTextureIds(node.children, ids)
+                // v2-only node type; the v1 SceneKit renderer never receives it.
+                is SceneNode.Model -> Unit
             }
         }
     }
@@ -1116,6 +1157,8 @@ public class ARKitEngine : SpatialEngine {
         when (node) {
             is SceneNode.Mesh -> processMeshNode(node, parent)
             is SceneNode.Group -> processGroupNode(node, parent)
+            // v2-only node type; the v1 SceneKit renderer never receives it.
+            is SceneNode.Model -> Unit
         }
     }
 
@@ -1617,6 +1660,7 @@ public class ARKitEngine : SpatialEngine {
     override fun stopSession() {
         arSession?.pause()
         lastFrameTime = 0L
+        lastFrameSampleTime = 0L
         sampledFrameInfo = null
         _state.value = EngineState.Ready
     }
@@ -1630,6 +1674,7 @@ public class ARKitEngine : SpatialEngine {
         currentScene = null
         sampledFrameInfo = null
         lastFrameTime = 0L
+        lastFrameSampleTime = 0L
         anchorMap.clear()
         anchorIdByUuid.clear()
 
@@ -1653,10 +1698,14 @@ public class ARKitEngine : SpatialEngine {
     private companion object {
         const val TAG = "ARKitEngine"
 
-        // Render ticks between ARFrame samples (~1 s at 60 fps). Anchors,
-        // planes and light estimates change slowly; the camera pose is
-        // refreshed every tick from pointOfView instead.
-        const val FRAME_SAMPLE_INTERVAL = 60L
+        // Wall-clock interval between ARFrame samples (frame-rate
+        // independent). 4 Hz keeps anchor / plane / tracking-state latency
+        // under ~250 ms while touching few enough ARFrames per GC cycle to
+        // leave ARKit's camera buffer pool alone. Needs iPhone validation:
+        // if "No video frame received. Dropping frame!" reappears, raise it
+        // (1000 ms was the previous known-safe value). The camera pose is
+        // refreshed every tick from pointOfView regardless.
+        const val FRAME_SAMPLE_INTERVAL_MS = 250L
 
         // Segment length for scene-content raycasts (meters)
         const val RAYCAST_MAX_DISTANCE = 100f

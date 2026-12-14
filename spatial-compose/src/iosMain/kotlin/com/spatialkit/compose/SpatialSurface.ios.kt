@@ -49,12 +49,11 @@ public actual fun SpatialSurface(
         factory = {
             // Create ARSCNView with a default frame
             ARSCNView(frame = CGRectMake(0.0, 0.0, 1.0, 1.0)).apply {
-                // Connect the view to the engine
+                // Connect the view to the engine. setARView installs the
+                // explicit M9.1 light rig and turns SceneKit's automatic
+                // lighting off — do not re-enable it here (it would double
+                // light the scene and overwrite the engine's light estimate).
                 arkitEngine.setARView(this)
-
-                // Enable AR features
-                autoenablesDefaultLighting = true
-                automaticallyUpdatesLighting = true
 
                 // Performance optimizations
                 preferredFramesPerSecond = 60
