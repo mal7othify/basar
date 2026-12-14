@@ -43,8 +43,6 @@ dependencyResolutionManagement {
 // }
 
 include(":composeApp")
-include(":server")
-include(":shared")
 include(":spatial-core")
 include(":spatial-engine")
 include(":spatial-engine-arcore")

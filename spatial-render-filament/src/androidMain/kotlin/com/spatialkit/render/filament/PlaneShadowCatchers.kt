@@ -61,10 +61,18 @@ internal class PlaneShadowCatchers(
                         .order(ByteOrder.nativeOrder())
                 positions.asFloatBuffer().put(
                     floatArrayOf(
-                        -0.5f, 0f, 0.5f,
-                        0.5f, 0f, 0.5f,
-                        0.5f, 0f, -0.5f,
-                        -0.5f, 0f, -0.5f,
+                        -0.5f,
+                        0f,
+                        0.5f,
+                        0.5f,
+                        0f,
+                        0.5f,
+                        0.5f,
+                        0f,
+                        -0.5f,
+                        -0.5f,
+                        0f,
+                        -0.5f,
                     ),
                 )
                 vb.setBufferAt(engine, 0, positions)

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, production-readiness]
+    branches: [main, production-readiness, v2-realism]
   pull_request:
 
 concurrency:
@@ -12,8 +12,9 @@ concurrency:
 jobs:
   build:
     name: Build & test
-    # macOS covers everything in one job: JVM, Android, JS (headless Chrome
-    # is preinstalled on the runner) and iOS klib compilation.
+    # macOS covers everything in one job: JVM, Android and iOS klib
+    # compilation. (The web tier — spatial-engine-webxr / -preview — is off
+    # the build on the v2 line; see settings.gradle.kts.)
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -26,33 +27,36 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # `build` includes `check`: unit tests, ktlintCheck, and the
-      # binary-compatibility apiCheck. Scoped to the published library
-      # modules — the demo app is compiled separately below.
+      # `build` includes `check`: unit tests and ktlintCheck. Scoped to the
+      # published library modules — the demo app is compiled separately below.
+      # (binary-compatibility apiCheck is suspended until R8; see the root
+      # build.gradle.kts.)
       # --max-workers=3 keeps concurrent Kotlin/Native link tasks from
       # exhausting the ~7 GB of runner memory.
       - name: Build and check library modules
         run: >
           ./gradlew --max-workers=3 --stacktrace
           :spatial-core:build
+          :spatial-tracking:build
+          :spatial-tracking-arcore:build
+          :spatial-render:build
+          :spatial-render-filament:build
           :spatial-engine:build
           :spatial-engine-arcore:build
           :spatial-engine-arkit:build
-          :spatial-engine-webxr:build
           :spatial-scene:build
           :spatial-dsl:build
           :spatial-compose:build
 
-      # The demo app (composeApp + shared + server) only needs to prove it
-      # compiles and its tests pass. Debug-only for iOS: release-mode
-      # framework links of the full Compose runtime OOM the runner and are
-      # never shipped from CI.
+      # The demo app only needs to prove it compiles and its tests pass.
+      # Debug-only for iOS: release-mode framework links of the full Compose
+      # runtime OOM the runner and are never shipped from CI. Note that the
+      # Kotlin iOS framework is header-only against FilamentBridge, so this
+      # step does not prove the Xcode app links — see docs for the
+      # scripts/build-filament-bridge.sh prerequisite.
       - name: Compile and test demo app
         run: >
           ./gradlew --max-workers=3 --stacktrace
           :composeApp:assembleDebug
-          :composeApp:jsBrowserDistribution
           :composeApp:linkDebugFrameworkIosSimulatorArm64
           :composeApp:check
-          :shared:check
-          :server:build

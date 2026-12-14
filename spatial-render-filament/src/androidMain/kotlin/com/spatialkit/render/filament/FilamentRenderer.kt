@@ -99,9 +99,14 @@ public class FilamentRenderer(
     private val iblManager: IblManager by lazy { IblManager(engine, scene, sunEntity) }
     private var iblStarted = false
     private var arMode = false
+    private var disposed = false
+
+    /** True after [dispose]; every other call is then a no-op. */
+    public val isDisposed: Boolean get() = disposed
     private var surfaceWidth = 0
     private var surfaceHeight = 0
     private val cameraToWorld = FloatArray(16)
+    private val projectionScratch = DoubleArray(16)
 
     override val capabilities: RenderCapabilities =
         RenderCapabilities(
@@ -158,6 +163,7 @@ public class FilamentRenderer(
         frame: TrackingFrame?,
         frameTimeNanos: Long,
     ) {
+        if (disposed) return
         advanceAnimations(frameTimeNanos)
         if (sceneSyncStarted) sceneSync.advanceAnimations(frameTimeNanos)
 
@@ -191,10 +197,13 @@ public class FilamentRenderer(
                 iblManager.update(estimate)
             }
             if (frame.trackingState == TrackingState.NORMAL) {
+                for (i in 0 until 16) projectionScratch[i] = frame.projectionMatrix[i].toDouble()
+                // Same clip range the tracking projection was built with, so
+                // Filament's culling/shadow cascades agree with the image.
                 camera.setCustomProjection(
-                    DoubleArray(16) { i -> frame.projectionMatrix[i].toDouble() },
-                    NEAR_PLANE,
-                    FAR_PLANE,
+                    projectionScratch,
+                    frame.nearPlane.toDouble(),
+                    frame.farPlane.toDouble(),
                 )
                 Matrix.invertM(cameraToWorld, 0, frame.viewMatrix, 0)
                 camera.setModelMatrix(cameraToWorld)
@@ -267,6 +276,7 @@ public class FilamentRenderer(
         width: Int,
         height: Int,
     ) {
+        if (disposed) return
         surfaceWidth = width
         surfaceHeight = height
         view.viewport = Viewport(0, 0, width, height)
@@ -279,6 +289,8 @@ public class FilamentRenderer(
     }
 
     override fun dispose() {
+        if (disposed) return
+        disposed = true
         models.values.forEach { model ->
             scene.removeEntities(model.asset.entities)
             assetLoader.destroyAsset(model.asset)
@@ -296,6 +308,7 @@ public class FilamentRenderer(
         swapChain?.let(engine::destroySwapChain)
         swapChain = null
         engine.destroyEntity(sunEntity)
+        engine.entityManager.destroy(sunEntity)
         engine.destroySkybox(skybox)
         engine.destroyRenderer(renderer)
         engine.destroyView(view)

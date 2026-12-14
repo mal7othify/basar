@@ -20,6 +20,10 @@ import com.spatialkit.scene.SphereNode
  * position/rotation set at creation time are treated as offsets from the
  * anchor's pose. Whenever tracking (re)starts, nodes are repositioned from
  * those stored offsets — losing and regaining tracking does not accumulate.
+ *
+ * Nodes are added to the scene immediately but stay **hidden** until the
+ * anchor reports TRACKING, and are hidden again while it is LOST/PAUSED, so
+ * anchored content never renders at its raw offset from the world origin.
  */
 @SpatialDsl
 public class AnchorScope(
@@ -47,12 +51,24 @@ public class AnchorScope(
             anchoredNodes.forEach { entry ->
                 entry.node.position = pose.position + (pose.rotation * entry.position)
                 entry.node.rotation = pose.rotation * entry.rotation
+                entry.node.visible = true
             }
+        }
+        anchor.onLost {
+            anchoredNodes.forEach { entry -> entry.node.visible = false }
         }
     }
 
     private fun <T : SpatialNode> register(node: T): T {
         anchoredNodes.add(AnchorOffset(node, node.position, node.rotation))
+        if (anchor.isTracking) {
+            anchor.pose?.let { pose ->
+                node.position = pose.position + (pose.rotation * node.position)
+                node.rotation = pose.rotation * node.rotation
+            }
+        } else {
+            node.visible = false
+        }
         scene.add(node)
         return node
     }

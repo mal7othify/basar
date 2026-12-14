@@ -1,8 +1,12 @@
 package com.spatialkit.tracking.arcore
 
+import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.view.Surface
+import androidx.core.content.ContextCompat
 import com.google.ar.core.Anchor
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.AugmentedImage
@@ -16,6 +20,11 @@ import com.google.ar.core.Plane
 import com.google.ar.core.Point
 import com.google.ar.core.Session
 import com.google.ar.core.exceptions.CameraNotAvailableException
+import com.google.ar.core.exceptions.UnavailableApkTooOldException
+import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
+import com.google.ar.core.exceptions.UnavailableDeviceNotCompatibleException
+import com.google.ar.core.exceptions.UnavailableException
+import com.google.ar.core.exceptions.UnavailableUserDeclinedInstallationException
 import com.spatialkit.core.log.SpatialLog
 import com.spatialkit.tracking.AnchorState
 import com.spatialkit.tracking.AnchorStatus
@@ -37,8 +46,10 @@ import com.spatialkit.tracking.TrackingFrame
 import com.spatialkit.tracking.TrackingProvider
 import com.spatialkit.tracking.TrackingSessionState
 import com.spatialkit.tracking.TrackingState
+import com.spatialkit.tracking.TrackingUnavailableException
 import com.spatialkit.tracking.Vec3
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -66,10 +77,36 @@ import com.google.ar.core.TrackingState as ArTrackingState
  * UV transform.
  *
  * The surface host reports size/rotation through [setDisplayGeometry].
+ *
+ * ## Availability and installation
+ *
+ * [initialize] resolves ARCore availability (polling the transient
+ * `UNKNOWN_CHECKING` state) and, when the APK is missing or outdated,
+ * launches the Play Store install flow on [installActivity] — the hello_ar
+ * pattern. It then throws [TrackingUnavailableException] with reason
+ * `INSTALL_REQUESTED` and stays uninitialized; call [initialize] again when
+ * the activity resumes. Other outcomes (unsupported device, declined
+ * install, missing camera permission) are typed the same way.
  */
 public class ARCoreTrackingProvider(
     private val context: Context,
+    /**
+     * Activity used to launch the ARCore install/update flow when needed.
+     * Without one, a missing ARCore fails initialization with
+     * [TrackingUnavailableException.Reason.INSTALL_REQUIRED].
+     */
+    private val installActivity: Activity? = context.findActivity(),
 ) : TrackingProvider {
+    /** True once an install flow was launched (ARCore must not re-prompt). */
+    private var installRequested = false
+
+    // Scratch buffers for depth copies, alternated per frame: Filament reads
+    // the previous frame's direct buffer asynchronously on its backend
+    // thread (PixelBufferDescriptor), so a single buffer could be
+    // overwritten mid-upload. Reallocated only when the depth size changes.
+    private val depthScratch = arrayOfNulls<ByteBuffer>(2)
+    private var depthScratchIndex = 0
+    private var depthRowScratch: ByteArray? = null
     private var session: Session? = null
     private var arConfig: Config? = null
     private var trackingConfig: TrackingConfig? = null
@@ -135,12 +172,17 @@ public class ARCoreTrackingProvider(
             trackingConfig = config
 
             try {
-                val availability = ArCoreApk.getInstance().checkAvailability(context)
-                if (availability != ArCoreApk.Availability.SUPPORTED_INSTALLED) {
-                    error("ARCore not available on this device: $availability")
+                ensureArCoreAvailable()
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    throw TrackingUnavailableException(
+                        TrackingUnavailableException.Reason.PERMISSION_DENIED,
+                        "Camera permission is required for ARCore tracking",
+                    )
                 }
 
-                val arSession = Session(context, EnumSet.noneOf(Session.Feature::class.java))
+                val arSession = createSession()
                 session = arSession
 
                 val supportsHdr = arSession.supportsLightMode(Config.LightEstimationMode.ENVIRONMENTAL_HDR)
@@ -169,6 +211,14 @@ public class ARCoreTrackingProvider(
                             augmentedImageDatabase = it
                         }
                         focusMode = Config.FocusMode.AUTO
+                        // update() runs on the vsync (main) thread. ARCore's
+                        // default BLOCKING mode would stall that thread waiting
+                        // for the next 30 fps camera frame (up to ~66 ms), which
+                        // starves Compose input and the HUD on 90/120 Hz
+                        // displays. LATEST_CAMERA_IMAGE returns immediately
+                        // with the newest frame; virtual content still renders
+                        // at display rate and repeats the camera image in between.
+                        updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                     }
                 arSession.configure(sessionConfig)
                 arConfig = sessionConfig
@@ -189,11 +239,117 @@ public class ARCoreTrackingProvider(
 
                 _state.value = TrackingSessionState.Ready
             } catch (e: Exception) {
-                _state.value = TrackingSessionState.Failed("ARCore initialization failed: ${e.message}", e)
+                val installPending =
+                    e is TrackingUnavailableException &&
+                        e.reason == TrackingUnavailableException.Reason.INSTALL_REQUESTED
+                // An install flow in progress is not a failure: stay
+                // uninitialized so initialize() can be retried on resume.
+                _state.value =
+                    if (installPending) {
+                        TrackingSessionState.Uninitialized
+                    } else {
+                        TrackingSessionState.Failed("ARCore initialization failed: ${e.message}", e)
+                    }
                 throw e
             }
         }
     }
+
+    /**
+     * Resolves ARCore availability, launching the install/update flow when
+     * needed. `UNKNOWN_CHECKING` is transient and polled as ARCore documents
+     * (200 ms, bounded).
+     */
+    private suspend fun ensureArCoreAvailable() {
+        val apk = ArCoreApk.getInstance()
+        var availability = apk.checkAvailability(context)
+        var polls = 0
+        while (availability == ArCoreApk.Availability.UNKNOWN_CHECKING && polls < AVAILABILITY_MAX_POLLS) {
+            delay(AVAILABILITY_POLL_MS)
+            availability = apk.checkAvailability(context)
+            polls++
+        }
+        when (availability) {
+            ArCoreApk.Availability.SUPPORTED_INSTALLED -> Unit
+
+            ArCoreApk.Availability.SUPPORTED_NOT_INSTALLED,
+            ArCoreApk.Availability.SUPPORTED_APK_TOO_OLD,
+            -> requestInstall(apk)
+
+            ArCoreApk.Availability.UNSUPPORTED_DEVICE_NOT_CAPABLE ->
+                throw TrackingUnavailableException(
+                    TrackingUnavailableException.Reason.DEVICE_NOT_SUPPORTED,
+                    "This device does not support ARCore",
+                )
+
+            else ->
+                throw TrackingUnavailableException(
+                    TrackingUnavailableException.Reason.UNKNOWN,
+                    "ARCore availability could not be determined ($availability)",
+                )
+        }
+    }
+
+    private fun requestInstall(apk: ArCoreApk) {
+        val activity =
+            installActivity ?: throw TrackingUnavailableException(
+                TrackingUnavailableException.Reason.INSTALL_REQUIRED,
+                "ARCore must be installed or updated, but no Activity is available for the install flow",
+            )
+        val status =
+            try {
+                // userRequestedInstall is true only for the first request: on
+                // the retry after the Play Store returns, ARCore must not
+                // re-prompt (and throws if the user declined).
+                apk.requestInstall(activity, !installRequested)
+            } catch (e: UnavailableUserDeclinedInstallationException) {
+                throw TrackingUnavailableException(
+                    TrackingUnavailableException.Reason.INSTALL_DECLINED,
+                    "ARCore installation was declined",
+                    e,
+                )
+            } catch (e: UnavailableDeviceNotCompatibleException) {
+                throw TrackingUnavailableException(
+                    TrackingUnavailableException.Reason.DEVICE_NOT_SUPPORTED,
+                    "This device does not support ARCore",
+                    e,
+                )
+            }
+        if (status == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
+            installRequested = true
+            throw TrackingUnavailableException(
+                TrackingUnavailableException.Reason.INSTALL_REQUESTED,
+                "ARCore installation requested; call initialize() again when the activity resumes",
+            )
+        }
+    }
+
+    private fun createSession(): Session =
+        try {
+            Session(context, EnumSet.noneOf(Session.Feature::class.java))
+        } catch (e: UnavailableException) {
+            val reason =
+                when (e) {
+                    is UnavailableDeviceNotCompatibleException ->
+                        TrackingUnavailableException.Reason.DEVICE_NOT_SUPPORTED
+
+                    is UnavailableUserDeclinedInstallationException ->
+                        TrackingUnavailableException.Reason.INSTALL_DECLINED
+
+                    is UnavailableArcoreNotInstalledException,
+                    is UnavailableApkTooOldException,
+                    -> TrackingUnavailableException.Reason.INSTALL_REQUIRED
+
+                    else -> TrackingUnavailableException.Reason.UNKNOWN
+                }
+            throw TrackingUnavailableException(reason, "ARCore session could not be created: ${e.message}", e)
+        } catch (e: SecurityException) {
+            throw TrackingUnavailableException(
+                TrackingUnavailableException.Reason.PERMISSION_DENIED,
+                "Camera permission is required for ARCore tracking",
+                e,
+            )
+        }
 
     override suspend fun start() {
         withContext(Dispatchers.Main) {
@@ -308,13 +464,10 @@ public class ARCoreTrackingProvider(
         // screen-space math works (the v1 lesson).
         val pose = camera.displayOrientedPose
 
+        val nearPlane = trackingConfig?.nearPlane ?: 0.1f
+        val farPlane = trackingConfig?.farPlane ?: 100f
         val projection = FloatArray(16)
-        camera.getProjectionMatrix(
-            projection,
-            0,
-            trackingConfig?.nearPlane ?: 0.1f,
-            trackingConfig?.farPlane ?: 100f,
-        )
+        camera.getProjectionMatrix(projection, 0, nearPlane, farPlane)
         val view = FloatArray(16)
         camera.getViewMatrix(view, 0)
 
@@ -338,6 +491,8 @@ public class ARCoreTrackingProvider(
             depthImage = if (isTracking) acquireDepth(frame) else null,
             anchors = if (isTracking) anchorStates() else emptyList(),
             trackedImages = if (isTracking) trackedImages(arSession) else emptyList(),
+            nearPlane = nearPlane,
+            farPlane = farPlane,
         )
     }
 
@@ -377,11 +532,11 @@ public class ARCoreTrackingProvider(
 
         val pose = hit.hitPose
         val plane = hit.trackable as? Plane
-        val normal =
-            plane?.centerPose?.let { centerPose ->
-                val yAxis = centerPose.yAxis
-                Vec3(yAxis[0], yAxis[1], yAxis[2])
-            } ?: Vec3(0f, 1f, 0f)
+        // Plane hits: the plane normal. Depth / surface-normal point hits:
+        // ARCore encodes the estimated surface normal as the hit pose's +Y.
+        val normalPose = plane?.centerPose ?: pose
+        val yAxis = normalPose.yAxis
+        val normal = Vec3(yAxis[0], yAxis[1], yAxis[2])
 
         return HitTestResult(
             position = Vec3(pose.tx(), pose.ty(), pose.tz()),
@@ -444,10 +599,9 @@ public class ARCoreTrackingProvider(
                 polygon.rewind()
 
                 val vertices =
-                    polygonArray
-                        .toList()
-                        .chunked(2)
-                        .map { (x, z) -> Vec3(x, 0f, z) }
+                    List(polygonArray.size / 2) { i ->
+                        Vec3(polygonArray[i * 2], 0f, polygonArray[i * 2 + 1])
+                    }
 
                 DetectedPlane(
                     id = "plane-${plane.hashCode()}",
@@ -581,11 +735,20 @@ public class ARCoreTrackingProvider(
             val height = depth.height
             val src = plane.buffer
             val rowStride = plane.rowStride
-            val out = ByteBuffer.allocateDirect(width * height * 2).order(ByteOrder.nativeOrder())
+            val bytes = width * height * 2
+            depthScratchIndex = (depthScratchIndex + 1) % depthScratch.size
+            val out =
+                depthScratch[depthScratchIndex]?.takeIf { it.capacity() == bytes }
+                    ?: ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder()).also {
+                        depthScratch[depthScratchIndex] = it
+                    }
+            out.clear()
             if (rowStride == width * 2) {
                 out.put(src)
             } else {
-                val row = ByteArray(width * 2)
+                val row =
+                    depthRowScratch?.takeIf { it.size == width * 2 }
+                        ?: ByteArray(width * 2).also { depthRowScratch = it }
                 for (y in 0 until height) {
                     src.position(y * rowStride)
                     src.get(row, 0, row.size)
@@ -709,10 +872,15 @@ public class ARCoreTrackingProvider(
         const val MIDDLE_GREY_PIXEL_INTENSITY = 0.466f
         const val CUBEMAP_REFRESH_INTERVAL_NS = 1_000_000_000L
 
+        // ArCoreApk.checkAvailability may return UNKNOWN_CHECKING briefly;
+        // ARCore documents re-querying after ~200 ms.
+        const val AVAILABILITY_POLL_MS = 200L
+        const val AVAILABILITY_MAX_POLLS = 10
+
         // ENVIRONMENTAL_HDR main-light intensity is relative radiance where
         // ~1.0 corresponds to direct sunlight; scale into lux for the
         // renderer (provisional — calibrated in R4).
-        const val MAIN_LIGHT_LUX_AT_UNIT_INTENSITY = 100_000f
+        const val MAIN_LIGHT_LUX_AT_UNIT_INTENSITY = LightEstimate.NOMINAL_MAIN_LIGHT_LUX
 
         val FALLBACK_UVS = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
     }

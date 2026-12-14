@@ -61,7 +61,8 @@ internal fun com.spatialkit.tracking.LightEstimate.toEngine(): com.spatialkit.en
     com.spatialkit.engine.LightEstimate(
         ambientIntensity = ambientIntensity,
         ambientColor = ambientColor,
-        directionalIntensity = mainLightIntensityLux,
+        // v1 contract: normalized, 1.0 ≈ nominal. v2 carries physical lux.
+        directionalIntensity = mainLightIntensityLux / com.spatialkit.tracking.LightEstimate.NOMINAL_MAIN_LIGHT_LUX,
         directionalDirection = mainLightDirection,
     )
 

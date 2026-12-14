@@ -27,8 +27,10 @@ import kotlin.math.sin
 fun SolarSystemDemo(onBack: () -> Unit) {
     var status by remember { mutableStateOf("Tap a planet to learn about it") }
 
-    // Orbit centre: table height in AR, nicely framed in the browser preview
-    val center = Vec3(0f, 0.25f, -0.7f)
+    // Orbit centre: table height in AR. Remembered so the content lambda's
+    // captures are stable — a fresh Vec3 per recomposition would change the
+    // lambda identity and rebuild (clear) the scene on every status update.
+    val center = remember { Vec3(0f, 0.25f, -0.7f) }
 
     // name, fact, radius (m), orbit radius (m), angular speed (rad/s), color
     val planets =
@@ -44,8 +46,8 @@ fun SolarSystemDemo(onBack: () -> Unit) {
         }
     val planetNodes = remember { arrayOfNulls<SpatialNode>(planets.size) }
     val angles = remember { FloatArray(planets.size) { it * 1.1f } }
-    var moonNode: SpatialNode? = null
-    var moonAngle = 0f
+    val moon = remember { arrayOfNulls<SpatialNode>(1) }
+    val moonAngle = remember { FloatArray(1) }
 
     DemoScaffold(screen = DemoScreen.SOLAR_SYSTEM, status = status, onBack = onBack) {
         // v2 (R3): the same declarative content + onFrame mutation, now on
@@ -58,17 +60,17 @@ fun SolarSystemDemo(onBack: () -> Unit) {
                     angles[i] += planets[i].speed * frame.deltaTime
                     planetNodes[i]?.position = center + orbitOffset(angles[i], planets[i].orbitRadius)
                 }
-                moonAngle += 3f * frame.deltaTime
+                moonAngle[0] += 3f * frame.deltaTime
                 val earth = planetNodes[2]
                 if (earth != null) {
-                    moonNode?.position = earth.position + orbitOffset(moonAngle, 0.028f)
+                    moon[0]?.position = earth.position + orbitOffset(moonAngle[0], 0.028f)
                 }
             },
             onError = { error -> status = "⚠ $error" },
         ) {
             // Sun
             sphere(radius = 0.05f, color = rgb(0xFFC107), id = "sun") {
-                position = vec3(center.x, center.y, center.z)
+                position = center
                 onTap = { _ -> status = "Sun — 99.8% of the solar system's mass" }
             }
 
@@ -86,8 +88,9 @@ fun SolarSystemDemo(onBack: () -> Unit) {
                     }
             }
 
-            moonNode =
+            moon[0] =
                 sphere(radius = 0.0045f, color = rgb(0xBDBDBD), id = "moon") {
+                    position = center + Vec3(planets[2].orbitRadius + 0.028f, 0f, 0f)
                     onTap = { _ -> status = "Moon — always shows Earth the same face" }
                 }
         }

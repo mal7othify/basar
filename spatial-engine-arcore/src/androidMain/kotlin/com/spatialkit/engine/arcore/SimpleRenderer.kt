@@ -723,7 +723,7 @@ public class SimpleRenderer(
     private fun createGeometryBuffers(
         vertices: FloatArray,
         normals: FloatArray,
-        indices: ShortArray,
+        indices: IntArray,
         uvs: FloatArray? = null,
     ): GeometryBuffers {
         // Generate VAO
@@ -788,16 +788,18 @@ public class SimpleRenderer(
         }
 
         // Upload index data
+        // 32-bit indices (GLES 3.0): honors the GeometryData contract so
+        // meshes beyond 65k vertices render intact.
         val indexBuffer =
             ByteBuffer
-                .allocateDirect(indices.size * 2)
+                .allocateDirect(indices.size * 4)
                 .order(ByteOrder.nativeOrder())
-                .asShortBuffer()
+                .asIntBuffer()
                 .put(indices)
                 .apply { position(0) }
 
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, indexVbo)
-        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, indices.size * 2, indexBuffer, GLES30.GL_STATIC_DRAW)
+        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, indices.size * 4, indexBuffer, GLES30.GL_STATIC_DRAW)
 
         // Unbind
         GLES30.glBindVertexArray(0)
@@ -837,8 +839,7 @@ public class SimpleRenderer(
             // Two UV components per three vertex components
             val uvs = geometry.uvs?.takeIf { it.size / 2 == vertices.size / 3 }
 
-            val shortIndices = ShortArray(indices.size) { indices[it].toShort() }
-            return@getOrPut createGeometryBuffers(vertices, normals, shortIndices, uvs)
+            return@getOrPut createGeometryBuffers(vertices, normals, indices, uvs)
         }
     }
 
@@ -1004,7 +1005,7 @@ public class SimpleRenderer(
             )
 
         val indices =
-            shortArrayOf(
+            intArrayOf(
                 // Front
                 0,
                 1,
@@ -1056,11 +1057,13 @@ public class SimpleRenderer(
      * Create sphere geometry data.
      */
     private fun createSphereGeometry(segments: Int = 16): GeometryBuffers {
-        val radius = 1.0f
+        // Unit sphere = diameter 1 (radius 0.5), matching SceneRaycaster,
+        // SceneBounds, SceneKit and Three.js; node scale carries the size.
+        val radius = 0.5f
         val rings = segments / 2
         val vertices = mutableListOf<Float>()
         val normals = mutableListOf<Float>()
-        val indices = mutableListOf<Short>()
+        val indices = mutableListOf<Int>()
 
         // Generate vertices
         for (ring in 0..rings) {
@@ -1090,20 +1093,20 @@ public class SimpleRenderer(
         // Generate indices
         for (ring in 0 until rings) {
             for (seg in 0 until segments) {
-                val first = (ring * (segments + 1) + seg).toShort()
-                val second = (first + segments + 1).toShort()
+                val first = (ring * (segments + 1) + seg)
+                val second = (first + segments + 1)
 
                 indices.add(first)
                 indices.add(second)
-                indices.add((first + 1).toShort())
+                indices.add((first + 1))
 
                 indices.add(second)
-                indices.add((second + 1).toShort())
-                indices.add((first + 1).toShort())
+                indices.add((second + 1))
+                indices.add((first + 1))
             }
         }
 
-        return createGeometryBuffers(vertices.toFloatArray(), normals.toFloatArray(), indices.toShortArray())
+        return createGeometryBuffers(vertices.toFloatArray(), normals.toFloatArray(), indices.toIntArray())
     }
 
     /**
@@ -1114,7 +1117,7 @@ public class SimpleRenderer(
         val halfHeight = 0.5f
         val vertices = mutableListOf<Float>()
         val normals = mutableListOf<Float>()
-        val indices = mutableListOf<Short>()
+        val indices = mutableListOf<Int>()
 
         // Top and bottom circles + sides
         for (i in 0..segments) {
@@ -1141,10 +1144,10 @@ public class SimpleRenderer(
 
         // Side indices
         for (i in 0 until segments) {
-            val topFirst = (i * 2).toShort()
-            val bottomFirst = (i * 2 + 1).toShort()
-            val topSecond = ((i + 1) * 2).toShort()
-            val bottomSecond = ((i + 1) * 2 + 1).toShort()
+            val topFirst = (i * 2)
+            val bottomFirst = (i * 2 + 1)
+            val topSecond = ((i + 1) * 2)
+            val bottomSecond = ((i + 1) * 2 + 1)
 
             indices.add(topFirst)
             indices.add(bottomFirst)
@@ -1156,7 +1159,7 @@ public class SimpleRenderer(
         }
 
         // Add caps
-        val centerTop = (vertices.size / 3).toShort()
+        val centerTop = (vertices.size / 3)
         vertices.add(0f)
         vertices.add(halfHeight)
         vertices.add(0f)
@@ -1164,7 +1167,7 @@ public class SimpleRenderer(
         normals.add(1f)
         normals.add(0f)
 
-        val centerBottom = (vertices.size / 3).toShort()
+        val centerBottom = (vertices.size / 3)
         vertices.add(0f)
         vertices.add(-halfHeight)
         vertices.add(0f)
@@ -1175,18 +1178,18 @@ public class SimpleRenderer(
         // Top cap indices
         for (i in 0 until segments) {
             indices.add(centerTop)
-            indices.add((i * 2).toShort())
-            indices.add(((i + 1) * 2).toShort())
+            indices.add((i * 2))
+            indices.add(((i + 1) * 2))
         }
 
         // Bottom cap indices
         for (i in 0 until segments) {
             indices.add(centerBottom)
-            indices.add(((i + 1) * 2 + 1).toShort())
-            indices.add((i * 2 + 1).toShort())
+            indices.add(((i + 1) * 2 + 1))
+            indices.add((i * 2 + 1))
         }
 
-        return createGeometryBuffers(vertices.toFloatArray(), normals.toFloatArray(), indices.toShortArray())
+        return createGeometryBuffers(vertices.toFloatArray(), normals.toFloatArray(), indices.toIntArray())
     }
 
     /**
@@ -1412,7 +1415,7 @@ public class SimpleRenderer(
 
             // Bind VAO and draw
             GLES30.glBindVertexArray(buffers.vao)
-            GLES30.glDrawElements(GLES30.GL_TRIANGLES, buffers.indexCount, GLES30.GL_UNSIGNED_SHORT, 0)
+            GLES30.glDrawElements(GLES30.GL_TRIANGLES, buffers.indexCount, GLES30.GL_UNSIGNED_INT, 0)
             GLES30.glBindVertexArray(0)
             if (glTexture != 0) {
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)

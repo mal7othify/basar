@@ -17,6 +17,7 @@ import com.google.android.filament.android.TextureHelper
 import com.google.android.filament.gltfio.AssetLoader
 import com.google.android.filament.gltfio.FilamentAsset
 import com.google.android.filament.gltfio.ResourceLoader
+import com.spatialkit.core.math.Matrix4
 import com.spatialkit.render.AnimationState
 import com.spatialkit.render.GeometryData
 import com.spatialkit.render.MaterialData
@@ -35,10 +36,11 @@ import com.google.android.filament.TextureSampler as FilamentSampler
  *
  * State is keyed by [SceneNode.id]. Between consecutive [submit] calls:
  * transform changes update the transform manager in place, visibility
- * toggles add/remove the entity from the scene, material changes update the
- * per-node material instance, geometry changes rebuild only that node's
- * buffers, and nodes that disappeared are destroyed. Submitting an
- * unchanged snapshot does no GPU work.
+ * toggles (including an invisible ancestor group) add/remove the entity
+ * from the scene, material changes update the per-node material instance,
+ * geometry changes rebuild only that node's buffers, and nodes that
+ * disappeared are destroyed. Submitting an unchanged snapshot does no GPU
+ * work. [SceneNode.castsShadow] on a group applies to its whole subtree.
  *
  * Frame-thread only, like the renderer that owns it.
  */
@@ -99,6 +101,26 @@ internal class SceneGraphSync(
     private val liveIds = HashSet<String>()
     private val liveTextureIds = HashSet<String>()
     private val scratchMatrix = FloatArray(16)
+    private val localMatrix = FloatArray(16)
+
+    /** One composed-matrix scratch per hierarchy depth (grown on demand). */
+    private val depthMatrices = ArrayList<FloatArray>()
+
+    private fun composedAt(depth: Int): FloatArray {
+        while (depthMatrices.size <= depth) depthMatrices.add(FloatArray(16))
+        return depthMatrices[depth]
+    }
+
+    /** Writes parent × local(T·R·S of [node]) into [out] without allocating. */
+    private fun composeWorld(
+        node: SceneNode,
+        parentMatrix: FloatArray,
+        out: FloatArray,
+    ) {
+        val t = node.transform
+        Matrix4.trs(t.position, t.rotation, t.scale, localMatrix)
+        Matrix.multiplyMM(out, 0, parentMatrix, 0, localMatrix, 0)
+    }
 
     fun submit(sceneData: SceneData) {
         liveIds.clear()
@@ -106,7 +128,7 @@ internal class SceneGraphSync(
 
         val identity = IDENTITY
         for (node in sceneData.nodes) {
-            syncNode(node, identity)
+            syncNode(node, identity, parentVisible = true, parentCastsShadow = false, depth = 0)
         }
 
         // Destroy state for nodes gone from the snapshot.
@@ -174,27 +196,35 @@ internal class SceneGraphSync(
     private fun syncNode(
         node: SceneNode,
         parentMatrix: FloatArray,
+        parentVisible: Boolean,
+        parentCastsShadow: Boolean,
+        depth: Int,
     ) {
+        val visible = parentVisible && node.visible
+        val castsShadow = parentCastsShadow || node.castsShadow
         when (node) {
             is SceneNode.Group -> {
-                // v1 semantics: an invisible group hides its whole subtree.
-                if (!node.visible) return
-                val composed = FloatArray(16)
-                Matrix.multiplyMM(composed, 0, parentMatrix, 0, node.transform.toMatrix().toFloatArray(), 0)
-                node.children.forEach { syncNode(it, composed) }
+                // v1 semantics: an invisible group hides its whole subtree —
+                // but the subtree stays *live*, so hiding is a scene
+                // remove, not a destroy + re-upload when it reappears.
+                val composed = composedAt(depth)
+                composeWorld(node, parentMatrix, composed)
+                for (child in node.children) {
+                    syncNode(child, composed, visible, castsShadow, depth + 1)
+                }
             }
 
             is SceneNode.Mesh -> {
                 liveIds.add(node.id)
                 node.material.baseColorTexture?.let { liveTextureIds.add(it.id) }
-                Matrix.multiplyMM(scratchMatrix, 0, parentMatrix, 0, node.transform.toMatrix().toFloatArray(), 0)
-                syncMesh(node, scratchMatrix)
+                composeWorld(node, parentMatrix, scratchMatrix)
+                syncMesh(node, scratchMatrix, visible, castsShadow)
             }
 
             is SceneNode.Model -> {
                 liveIds.add(node.id)
-                Matrix.multiplyMM(scratchMatrix, 0, parentMatrix, 0, node.transform.toMatrix().toFloatArray(), 0)
-                syncModel(node, scratchMatrix)
+                composeWorld(node, parentMatrix, scratchMatrix)
+                syncModel(node, scratchMatrix, visible, castsShadow)
             }
         }
     }
@@ -202,45 +232,41 @@ internal class SceneGraphSync(
     private fun syncMesh(
         node: SceneNode.Mesh,
         worldMatrix: FloatArray,
+        visible: Boolean,
+        castsShadow: Boolean,
     ) {
         var state = meshes[node.id]
 
         if (state != null && state.geometry !== node.geometry && state.geometry != node.geometry) {
             // Geometry replaced: rebuild the node from scratch (rare).
-            android.util.Log.i("SceneSyncDebug", "geometry rebuild for '${node.id}'")
             destroyMesh(state)
             meshes.remove(node.id)
             state = null
         }
 
         if (state == null) {
-            state = createMesh(node, worldMatrix)
+            state = createMesh(node, worldMatrix, castsShadow)
             meshes[node.id] = state
         } else {
             if (state.material !== node.material && state.material != node.material) {
                 applyMaterial(state, node.material)
             }
-            if (state.castsShadow != node.castsShadow) {
+            if (state.castsShadow != castsShadow) {
                 val rm = engine.renderableManager
-                rm.setCastShadows(rm.getInstance(state.entity), node.castsShadow)
-                state.castsShadow = node.castsShadow
+                rm.setCastShadows(rm.getInstance(state.entity), castsShadow)
+                state.castsShadow = castsShadow
             }
             if (!state.worldMatrix.contentEquals(worldMatrix)) {
-                val sx = worldMatrix[0]
-                if (sx.isNaN() || kotlin.math.abs(sx) < 1e-5f) {
-                    android.util.Log.w("SceneSyncDebug", "mesh '${node.id}' suspicious matrix m0=$sx")
-                }
                 val tm = engine.transformManager
                 tm.setTransform(tm.getInstance(state.entity), worldMatrix)
                 worldMatrix.copyInto(state.worldMatrix)
             }
         }
 
-        if (node.visible && !state.inScene) {
+        if (visible && !state.inScene) {
             scene.addEntity(state.entity)
             state.inScene = true
-        } else if (!node.visible && state.inScene) {
-            android.util.Log.i("SceneSyncDebug", "mesh '${node.id}' hidden (visible=false)")
+        } else if (!visible && state.inScene) {
             scene.removeEntity(state.entity)
             state.inScene = false
         }
@@ -249,6 +275,7 @@ internal class SceneGraphSync(
     private fun createMesh(
         node: SceneNode.Mesh,
         worldMatrix: FloatArray,
+        castsShadow: Boolean,
     ): MeshState {
         val mesh = PrimitiveMeshes.build(node.geometry)
         val tangents = TangentFrames.fromNormals(mesh.normals)
@@ -289,7 +316,7 @@ internal class SceneGraphSync(
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, vertexBuffer, indexBuffer)
             .material(0, instance)
             // R5: real directional shadow maps.
-            .castShadows(node.castsShadow)
+            .castShadows(castsShadow)
             .receiveShadows(true)
             .build(engine, entity)
 
@@ -305,7 +332,7 @@ internal class SceneGraphSync(
                 geometry = node.geometry,
                 material = node.material,
                 worldMatrix = worldMatrix.copyOf(),
-                castsShadow = node.castsShadow,
+                castsShadow = castsShadow,
                 inScene = false,
             )
         applyMaterial(state, node.material)
@@ -397,6 +424,8 @@ internal class SceneGraphSync(
     private fun syncModel(
         node: SceneNode.Model,
         worldMatrix: FloatArray,
+        visible: Boolean,
+        castsShadow: Boolean,
     ) {
         var state = models[node.id]
 
@@ -425,7 +454,7 @@ internal class SceneGraphSync(
                     animation = node.animation,
                     animationStartNanos = -1L,
                     worldMatrix = worldMatrix.copyOf(),
-                    castsShadow = node.castsShadow,
+                    castsShadow = castsShadow,
                     inScene = false,
                 )
             models[node.id] = state
@@ -437,8 +466,8 @@ internal class SceneGraphSync(
                 state.animation = node.animation
                 state.animationStartNanos = -1L
             }
-            if (state.castsShadow != node.castsShadow) {
-                state.castsShadow = node.castsShadow
+            if (state.castsShadow != castsShadow) {
+                state.castsShadow = castsShadow
                 applyModelShadows(state)
             }
             if (!state.worldMatrix.contentEquals(worldMatrix)) {
@@ -448,17 +477,16 @@ internal class SceneGraphSync(
             }
         }
 
-        if (node.visible && !state.inScene) {
+        if (visible && !state.inScene) {
             scene.addEntities(state.asset.entities)
             state.inScene = true
-        } else if (!node.visible && state.inScene) {
+        } else if (!visible && state.inScene) {
             scene.removeEntities(state.asset.entities)
             state.inScene = false
         }
     }
 
     private fun destroyMesh(state: MeshState) {
-        android.util.Log.i("SceneSyncDebug", "destroyMesh entity=${state.entity}")
         if (state.inScene) scene.removeEntity(state.entity)
         engine.destroyEntity(state.entity)
         EntityManager.get().destroy(state.entity)
@@ -479,7 +507,6 @@ internal class SceneGraphSync(
     }
 
     private fun destroyModel(state: ModelState) {
-        android.util.Log.i("SceneSyncDebug", "destroyModel key=${state.contentKey}")
         if (state.inScene) scene.removeEntities(state.asset.entities)
         assetLoader.destroyAsset(state.asset)
     }

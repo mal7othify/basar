@@ -1,9 +1,10 @@
 # Basar v2 — Realism-First Rewrite Plan
 
-**Status: design draft — not scheduled.** This documents how we would rebuild
-Basar if realism (Pokémon GO-class outdoor AR) became the top priority,
-while keeping the Kotlin Multiplatform identity and the Compose-like API.
-v1 (M0–M12, this repo) stays the shipping library until a v2 decision is made.
+**Status: in progress on branch `v2-realism`** (approved 2026-08-07). R0, R1,
+R3, R4 (Android half) and R5 are implemented and device-validated on Android;
+R2 (ARKit adapter) is the next milestone and needs an iPhone. This document is
+the plan; `README.md` and `.claude/CLAUDE.md` carry the current status.
+v1 (M0–M12) stays on `main` until the rewrite reaches parity.
 
 **The buy-vs-build check comes first:** if the goal is shipping a
 Pokémon GO-like *product* rather than a Kotlin *library*, the honest answer

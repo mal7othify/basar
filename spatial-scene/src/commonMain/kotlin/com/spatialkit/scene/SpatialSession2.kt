@@ -53,9 +53,23 @@ public class SpatialSession2(
     private val provider: TrackingProvider get() = runtime.provider
     private val renderer: SceneRenderer get() = runtime.renderer
 
+    /**
+     * Whether real-world occlusion of virtual content is in effect for this
+     * session: the renderer supports it, the provider reports depth on this
+     * device, and the last [start] config asked for it ([TrackingConfig.depth]).
+     * [com.spatialkit.render.RenderCapabilities.supportsOcclusion] alone is
+     * only the renderer's half. Meaningful after [start].
+     */
+    public val occlusionActive: Boolean
+        get() =
+            renderer.capabilities.supportsOcclusion &&
+                provider.capabilities.supportsDepth &&
+                lastConfig.depth
+
     private var userFrameCallback: ((FrameData) -> Unit)? = null
     private var errorCallback: ((EngineError) -> Unit)? = null
     private var errorReported = false
+    private var lastConfig: TrackingConfig = TrackingConfig()
 
     /** Latest adapted frame, cached for screen-point picking. */
     private var lastFrame: FrameData? = null
@@ -81,6 +95,7 @@ public class SpatialSession2(
         userFrameCallback = onFrame
         errorCallback = onError
         errorReported = false
+        lastConfig = config
         runtime.onFrame = ::handleFrame
         runtime.onFrameError = { t ->
             if (!errorReported) {
@@ -96,9 +111,17 @@ public class SpatialSession2(
         runtime.start(config)
     }
 
-    /** Stops the frame loop and pauses tracking; [start] resumes. */
+    /** Stops the frame loop and pauses tracking; [resume] or [start] resumes. */
     public fun stop() {
         runtime.stop()
+    }
+
+    /**
+     * Resumes a session paused with [stop], keeping the callbacks and config
+     * from the last [start] (the app-lifecycle pause/resume path).
+     */
+    public suspend fun resume() {
+        runtime.start(lastConfig)
     }
 
     /** Stops and releases the provider, renderer, and scene. */

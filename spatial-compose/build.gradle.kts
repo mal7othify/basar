@@ -33,6 +33,8 @@ kotlin {
             api(compose.ui)
             api(compose.animation)
             implementation(compose.foundation)
+            // Lifecycle pause/resume of the AR session (LocalLifecycleOwner)
+            implementation(libs.androidx.lifecycle.runtimeCompose)
 
             // api: SpatialView exposes SpatialSceneScope, SessionMode, EngineConfig,
             // SpatialSession, FrameData, EngineError

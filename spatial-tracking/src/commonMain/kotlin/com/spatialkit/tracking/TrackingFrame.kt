@@ -32,6 +32,13 @@ public class TrackingFrame(
     public val depthImage: DepthImage? = null,
     public val anchors: List<AnchorState> = emptyList(),
     public val trackedImages: List<TrackedImage> = emptyList(),
+    /**
+     * Clip range [projectionMatrix] was built with ([TrackingConfig.nearPlane]
+     * / [TrackingConfig.farPlane]). Renderers must use the same range for
+     * their camera so culling, shadows and depth tests agree with the image.
+     */
+    public val nearPlane: Float = 0.1f,
+    public val farPlane: Float = 100f,
 )
 
 /** Pose (position + rotation) in world space. */
@@ -117,4 +124,14 @@ public class LightEstimate(
     public val sphericalHarmonics: FloatArray? = null,
     /** HDR environment cubemap handle for reflections, when available. */
     public val environmentCubemap: EnvironmentCubemap? = null,
-)
+) {
+    public companion object {
+        /**
+         * Main-light illuminance that corresponds to v1's normalized
+         * intensity of 1.0 ("nominally lit"). Providers scale their relative
+         * main-light estimate by this; `mainLightIntensityLux / NOMINAL_MAIN_LIGHT_LUX`
+         * recovers the normalized value.
+         */
+        public const val NOMINAL_MAIN_LIGHT_LUX: Float = 100_000f
+    }
+}

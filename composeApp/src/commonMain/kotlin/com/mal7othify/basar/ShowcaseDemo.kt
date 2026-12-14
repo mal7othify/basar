@@ -26,8 +26,8 @@ import com.spatialkit.scene.GltfModel
 import com.spatialkit.scene.SpatialAnimator
 import com.spatialkit.scene.SpatialNode
 import com.spatialkit.scene.SpatialSession2
-import com.spatialkit.tracking.TrackingConfig
 import com.spatialkit.scene.loadGltf
+import com.spatialkit.tracking.TrackingConfig
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -155,6 +155,7 @@ fun ShowcaseDemo(onBack: () -> Unit) {
                                 "${hit.position.y.round2()}, ${hit.position.z.round2()}) — " +
                                 "drag / pinch / twist it"
                         }
+
                         hit == null ->
                             lastTapInfo =
                                 if (planeCount == 0) {
@@ -162,6 +163,7 @@ fun ShowcaseDemo(onBack: () -> Unit) {
                                 } else {
                                     "Missed the detected surface — aim at it and tap again"
                                 }
+
                         else -> lastTapInfo = "Model still loading..."
                     }
                 }

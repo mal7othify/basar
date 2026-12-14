@@ -44,9 +44,13 @@ public class FilamentRenderer : SceneRenderer {
 
     override val capabilities: RenderCapabilities =
         RenderCapabilities(
-            supportsIbl = true, // wired in R4; the engine itself is capable
-            supportsShadows = true,
-            supportsOcclusion = false, // LiDAR depth-write background lands in R5
+            // Honest R0 state: the bridge renders glTF models with a fixed
+            // sun and no IBL, shadow maps (castShadows is off — see
+            // FilamentBridge.mm) or depth occlusion. These flip to true as
+            // R2/R4/R5 land on iOS.
+            supportsIbl = false,
+            supportsShadows = false,
+            supportsOcclusion = false,
             supportsAnimation = true,
         )
 

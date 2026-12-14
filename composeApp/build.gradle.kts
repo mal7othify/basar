@@ -33,8 +33,7 @@ kotlin {
             implementation(compose.preview)
             implementation(libs.androidx.activity.compose)
 
-            // Platform-specific: ARCore engine
-            implementation(project(":spatial-engine-arcore"))
+            // ARCore SDK (availability checks in the demo's bring-up screens)
             implementation(libs.arcore)
 
             // v2: ARCore tracking-only provider
@@ -50,7 +49,6 @@ kotlin {
             implementation(libs.androidx.lifecycle.viewmodelCompose)
             implementation(libs.androidx.lifecycle.runtimeCompose)
             implementation(libs.androidx.navigation.compose)
-            implementation(projects.shared)
 
             // Spatial libraries - common API
             implementation(project(":spatial-compose"))

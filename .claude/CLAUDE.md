@@ -2,20 +2,22 @@
 
 ## Project Overview
 
-A Kotlin Multiplatform library that provides a unified, Compose-like API for building AR/VR/Spatial applications.
-Developers write spatial logic once and deploy to multiple platforms (Android AR, iOS AR, VR headsets, Web).
+A Kotlin Multiplatform library that provides a unified, Compose-like API for building AR/Spatial applications.
+Developers write spatial logic once in shared Kotlin; one Filament renderer draws it, fed by thin per-platform
+tracking adapters (ARCore today, ARKit next). Web is parked; VR is not implemented.
 
 ## Core Principles
 
 1. **Compose-like DSL** - API should feel familiar to Compose developers
-2. **Write once, run anywhere** - Shared Kotlin code with platform-specific renderers
+2. **Shared logic, one renderer** - Shared Kotlin scene/DSL/interaction; platforms contribute tracking only
 3. **Progressive complexity** - Simple things easy, complex things possible
 4. **Type safety** - Leverage Kotlin's type system for compile-time checks
 
 ## Architecture Principle
 
-ENGINE FIRST. The renderer interface defines the contract. Scene graph and DSL are shaped by what renderers actually
-need.
+CONTRACT FIRST. `TrackingProvider` (spatial-tracking) and `SceneRenderer` (spatial-render) define the contracts;
+scene graph and DSL are shaped by what they actually need. v1's merged `SpatialEngine` is a compatibility layer
+until the iOS adapter lands (then it is deleted).
 
 ## Tech Stack
 
@@ -26,14 +28,16 @@ need.
 
 ## Module Structure
 
-- `spatial-core` - Pure Kotlin math primitives (Vec3, Quaternion, Transform)
-- `spatial-engine` - Core renderer interface + abstractions (THE IMPORTANT PART)
-- `spatial-engine-webxr` - WebXR implementation (Kotlin/JS + Three.js)
-- `spatial-engine-arcore` - ARCore implementation (Android)
-- `spatial-engine-arkit` - ARKit implementation (iOS, SceneKit-backed)
-- `spatial-scene` - Scene graph built on engine requirements
+- `spatial-core` - Pure Kotlin math primitives (Vec3, Quaternion, Transform, Matrix4)
+- `spatial-tracking` - v2 tracking contract (TrackingProvider, TrackingFrame) — THE IMPORTANT PART, with spatial-render
+- `spatial-tracking-arcore` - ARCore tracking-only provider (Android)
+- `spatial-render` - v2 renderer contract (SceneRenderer) + SceneData payload types
+- `spatial-render-filament` - Filament renderer (Android JNI; iOS via native/filament-bridge cinterop)
+- `spatial-scene` - Scene graph, SpatialSession2/SpatialRuntime2, InteractionManager, GltfLoader
 - `spatial-dsl` - Kotlin DSL for building scenes (zero-overhead syntax sugar)
-- `spatial-compose` - Compose Multiplatform integration
+- `spatial-compose` - Compose Multiplatform integration (SpatialView2; v1 SpatialView kept for the transition)
+- `spatial-engine`, `spatial-engine-arcore`, `spatial-engine-arkit` - v1 merged engines (compat layer, to be deleted)
+- `spatial-engine-webxr`, `spatial-engine-preview` - v1 web tier, OFF the build (parked until post-R8)
 
 ## Code Style
 
@@ -46,72 +50,48 @@ need.
 
 ## Current Phase
 
-✅ **Foundation complete (M0–M6)** — full architecture stack:
-**Compose DSL (@Composable) → Kotlin DSL (spatialScene) → Scene Graph → Engine Interface → Platform Renderers**
+🚧 **v2 realism-first rewrite on branch `v2-realism`** (design: docs/V2_REALISM_REWRITE.md, R0–R8). v1 (M0–M12,
+see PRODUCTION_PLAN.md) stays on `main`.
 
-✅ **M7 (textured GLB models), M8 (gestures), M9 (AR realism) — code-complete**
-(see PRODUCTION_PLAN.md for per-milestone breakdowns).
-M9 shipped: light estimation feeding renderer lighting on all three platforms
-(`enableLightEstimation` defaults to true; `LightEstimate.ambientIntensity`
-normalized so 1.0 = nominal), soft blob shadows via `castsShadow` on
-nodes (shared `SceneBounds` + native per-renderer discs), and ARCore depth
-occlusion behind opt-in `EngineConfig.enableDepthOcclusion` (iOS/Web report
-`supportsDepthOcclusion = false` honestly — SceneKit can't composite depth).
+Done and device-validated on Android (Galaxy S25 Ultra):
+- **R0** Filament renderer spike (Android + iOS simulator via `FilamentBridge` cinterop).
+- **R1** `spatial-tracking` contract + ARCore tracking-only provider; AR camera background through Filament
+  (shared EGL context, 6 OES texture names, per-frame rebind — the SceneView pattern; `UpdateMode.LATEST_CAMERA_IMAGE`
+  so `Session.update()` never blocks the vsync thread).
+- **R3** scene payload moved to `spatial-render`; retained-mode `SceneGraphSync`; `SpatialSession2` / `SpatialView2`;
+  all demos migrated. (`spatial-engine` typealiases keep v1 compiling; v1 is deleted when R2 lands.)
+- **R4 (Android half)** HDR IBL (SH → IndirectLight, ~1 Hz cubemap reflections) + `AnimatedModelNode` / `gltfModel {}`.
+- **R5** depth-writing camera background (per-pixel occlusion, `TrackingConfig.depth`) + shadow maps + plane shadow
+  catchers.
 
-✅ **M10 (non-XR preview renderer) — done, verified in headless Chrome.**
-`spatial-engine-preview` (js + jvm targets): `PreviewEngine` renders via the
-Three.js scene sync shared with WebXR (extracted as public
-`ThreeSceneRenderer` in `spatial-engine-webxr`), with an orbit camera
-(`OrbitCameraModel` in commonMain, jvm-tested), a y=0 grid reported as a
-synthetic plane (`performHitTest` → `planeId="preview-floor"`), and taps
-forwarded via `onTap`. `SpatialSurface.js` defaults to `WebAutoEngine`,
-which picks WebXR vs preview inside `initialize()` (async capability probe;
-the frame pipeline binds to one engine per session — don't try to swap
-engines after `runtime.start`). Desktop-JVM OpenGL variant deliberately
-dropped: composeApp has no desktop target; the browser is the dev loop.
-Also fixed latent WebXR GLB crash (`Float32Array` external `set` operator →
-`TypedArray.set(value, offset)`; Kotlin `FloatArray` IS `Float32Array` at
-runtime — pass buffers directly).
-
-✅ **M12 (tracking & persistence) — code-complete** (M11 deliberately
-skipped for now). M12.1: WebXR anchors are XRAnchor-backed (created from
-`SceneData.anchors` on the XR frame, plane anchors in `planeSpace`, stale
-ones deleted; software-anchor fallback without the module) and
-`XRFrame.detectedPlanes` feeds `FrameData.detectedPlanes`;
-`performHitTest` intersects detected planes via the shared `PlaneRaycaster`
-(spatial-engine commonMain, unit-tested). M12.2: image tracking behind
-`supportsImageTracking` — `EngineConfig.referenceImages` (bytes +
-required physical width) → `FrameData.trackedImages` on ARCore
-(AugmentedImageDatabase) and ARKit (`detectionImages` +
-`maximumNumberOfTrackedImages`); WebXR/preview report false. M12.3:
-anchor persistence scoped to local handles —
-`SpatialEngine.persistAnchor(anchorId)` → store handle →
-`AnchorType.Persistent(handle)` next session, behind
-`supportsAnchorPersistence`; WebXR-only (Chrome persistent anchors).
-ARKit world-map persistence and ARCore Cloud Anchors (needs Google Cloud
-project) deferred with honest capability=false. Also fixed: ARKit engine
-ignored `SceneData.anchors` entirely — iOS now creates request-backed
-ARAnchors and reports request-keyed states.
-
-🚧 **Pending: combined on-device validation pass** (M7.12 + M8.5 + M9.4 +
-M12.1 WebXR + M12.2 on both AR platforms):
-Android already validated through M8; needs an M9 re-run (lighting response,
-shadows, occlusion on a Depth phone). iPhone (`scripts/run-ios.sh`) + WebXR
-runs pending — no iOS device on hand as of 2026-07-08.
+Open:
+- **R2** ARKit tracking adapter (needs an iPhone). Until then `SpatialView2` reports `EngineError.NotSupported` on
+  iOS and the iOS Filament renderer honestly reports no IBL/shadows/occlusion.
+- R4/R5 iOS halves, **R6** interaction parity review, **R7** geospatial anchors, **R8** sample + perf pass, then
+  delete `spatial-engine*` v1, re-enable the binary-compatibility validator, first Maven Central release.
 
 ### Platform Status
 
-- **Android**: ARCore engine + Compose integration ✅ (only renderer with depth occlusion)
-- **Web**: WebXR engine + Compose integration ✅ (anchors XRAnchor-backed + plane detection since M12.1, with software-anchor fallback where the modules are missing; light estimation needs Chrome's `light-estimation` feature); non-XR preview fallback on browsers without immersive XR ✅
-- **iOS**: ARKit engine (SceneKit) + Compose integration ✅ (custom meshes done; on-device validation pending)
+- **Android**: Filament + ARCore (v2) ✅ device-validated. v1 `spatial-engine-arcore` (GLES) still compiles.
+- **iOS**: v2 renders glTF models only (R0); no tracking adapter. v1 ARKit + SceneKit `SpatialView` compiles but is
+  not used by the demo app. Fresh clones must run `scripts/build-filament-bridge.sh` before Xcode links.
+- **Web**: parked. `spatial-engine-webxr` / `spatial-engine-preview` are kept in the tree but excluded from
+  `settings.gradle.kts`. The library modules' `src/jsMain` actuals were deleted with the js targets (restore them
+  from `main`); revival also needs a `SceneNode.Model` branch in the Three.js renderers.
+- **VR**: not implemented.
 
-### Roadmap (after M10)
+### Known gaps worth remembering
 
-Tracked milestone-by-milestone in PRODUCTION_PLAN.md:
-- **M11** 2D UI in space (labels, billboards, Compose panels) — skipped ahead to M12, still open
-- **M12** Tracking & persistence — done (WebXR anchors/planes, image tracking, local anchor persistence on WebXR; ARKit world maps + ARCore Cloud Anchors deferred)
-- **M13** Real VR (stereo rendering + controllers) — or narrow the AR/VR claim
-- First Maven Central release: pending — cut a `v*` tag (workflow exists)
+- `Transform.inverse()` / `combine()` are exact only for uniform scale (documented); use `toMatrix()` otherwise.
+- Two glTF paths exist: CPU `GltfLoader` → `ModelNode` (meshes, no animation) and renderer-side `AnimatedModelNode`
+  → gltfio. They render the same GLB differently; prefer `gltfModel {}` on v2.
+- `RenderCapabilities.supportsOcclusion` is renderer-level; `SpatialSession2.occlusionActive` is the effective
+  answer (renderer + provider `supportsDepth` + `TrackingConfig.depth`).
+- ARCore availability: the provider polls `UNKNOWN_CHECKING`, launches the Play Store install flow on the host
+  Activity and throws typed `TrackingUnavailableException`s; `SpatialView2` retries the start on resume. Needs a
+  device without ARCore to validate end to end.
+- v1 ARKit samples the ARFrame every 250 ms (was 1 s) to avoid starving ARKit's camera buffer pool through
+  Kotlin/Native wrapper retention; unvalidated on an iPhone — raise `FRAME_SAMPLE_INTERVAL_MS` if frame drops recur.
 
 ### Update model (important for docs and examples)
 

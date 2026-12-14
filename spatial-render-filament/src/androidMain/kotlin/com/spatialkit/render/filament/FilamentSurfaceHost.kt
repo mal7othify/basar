@@ -33,11 +33,13 @@ public class FilamentSurfaceHost(
             renderCallback =
                 object : UiHelper.RendererCallback {
                     override fun onNativeWindowChanged(surface: Surface) {
+                        if (renderer.isDisposed) return
                         renderer.swapChain?.let(renderer.engine::destroySwapChain)
                         renderer.swapChain = renderer.engine.createSwapChain(surface)
                     }
 
                     override fun onDetachedFromSurface() {
+                        if (renderer.isDisposed) return
                         renderer.swapChain?.let {
                             renderer.engine.destroySwapChain(it)
                             renderer.engine.flushAndWait()
@@ -49,6 +51,7 @@ public class FilamentSurfaceHost(
                         width: Int,
                         height: Int,
                     ) {
+                        if (renderer.isDisposed) return
                         renderer.onResized(width, height)
                         this@FilamentSurfaceHost.onResized?.invoke(width, height)
                     }
@@ -63,7 +66,7 @@ public class FilamentSurfaceHost(
         object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
                 Choreographer.getInstance().postFrameCallback(this)
-                if (uiHelper.isReadyToRender) {
+                if (uiHelper.isReadyToRender && !renderer.isDisposed) {
                     renderer.render(null, frameTimeNanos)
                 }
             }

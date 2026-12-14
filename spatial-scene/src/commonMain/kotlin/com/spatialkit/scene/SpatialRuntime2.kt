@@ -24,6 +24,7 @@ public class SpatialRuntime2(
 ) {
     private var running = false
     private var disposed = false
+    private var initialized = false
 
     /** Called every tick with this frame's tracking state (null while none). */
     public var onFrame: ((TrackingFrame?) -> Unit)? = null
@@ -42,7 +43,12 @@ public class SpatialRuntime2(
     public suspend fun start(config: TrackingConfig = TrackingConfig()) {
         check(!disposed) { "Runtime is disposed" }
         if (running) return
-        provider.initialize(config)
+        // Providers initialize once per lifetime; a stop()/start() cycle
+        // (app pause/resume) only pauses and resumes the platform session.
+        if (!initialized) {
+            provider.initialize(config)
+            initialized = true
+        }
         provider.start()
         running = true
         ticker.start(::tick)

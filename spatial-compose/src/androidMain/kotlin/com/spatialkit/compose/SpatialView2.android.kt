@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.view.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.RememberObserver
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -13,6 +14,7 @@ import com.spatialkit.render.filament.FilamentRenderer
 import com.spatialkit.render.filament.FilamentSurfaceHost
 import com.spatialkit.scene.SpatialSession2
 import com.spatialkit.tracking.arcore.ARCoreTrackingProvider
+import com.spatialkit.tracking.arcore.findActivity
 
 /**
  * Android v2 stack: shared-EGL Filament renderer + ARCore tracking-only
@@ -21,11 +23,14 @@ import com.spatialkit.tracking.arcore.ARCoreTrackingProvider
  */
 @Composable
 internal actual fun rememberSpatialStack2(): SpatialStack2 {
-    val context = LocalContext.current.applicationContext
+    val localContext = LocalContext.current
+    val context = localContext.applicationContext
+    // The hosting Activity (if any) shows ARCore's install/update prompt.
+    val installActivity = localContext.findActivity()
     return remember {
         val egl = EglContextHelper()
         val renderer = FilamentRenderer(context, egl.eglContext)
-        val provider = ARCoreTrackingProvider(context)
+        val provider = ARCoreTrackingProvider(context, installActivity)
         // Several texture names: ARCore rotates through them (its internal
         // double-buffering), reporting the per-frame one to the renderer.
         provider.setCameraTextureIds(IntArray(6) { egl.createExternalTexture() })
@@ -36,13 +41,27 @@ internal actual fun rememberSpatialStack2(): SpatialStack2 {
 private class AndroidSpatialStack2(
     private val egl: EglContextHelper,
     override val session: SpatialSession2,
-) : SpatialStack2 {
+) : SpatialStack2,
+    RememberObserver {
+    private var disposed = false
+
     override fun dispose() {
+        if (disposed) return
+        disposed = true
         // The session disposes the renderer (and with it the Filament
         // engine) before the shared EGL context goes away.
         session.dispose()
         egl.destroy()
     }
+
+    // Native resources are created inside remember {}: if the composition
+    // is abandoned before it applies, no DisposableEffect ever runs, so the
+    // RememberObserver hooks are the only release path.
+    override fun onAbandoned() = dispose()
+
+    override fun onForgotten() = dispose()
+
+    override fun onRemembered() = Unit
 }
 
 @Composable

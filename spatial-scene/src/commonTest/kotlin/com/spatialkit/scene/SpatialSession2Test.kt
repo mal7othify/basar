@@ -22,19 +22,23 @@ import com.spatialkit.tracking.TrackingSessionState
 import com.spatialkit.tracking.TrackingState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SpatialSession2Test {
-    private class FakeProvider : TrackingProvider {
+    private class FakeProvider(
+        supportsDepth: Boolean = false,
+    ) : TrackingProvider {
         override val capabilities =
             TrackingCapabilities(
                 supportsPlaneDetection = true,
                 supportsImageTracking = false,
-                supportsDepth = false,
+                supportsDepth = supportsDepth,
                 supportsHdrLightEstimation = false,
                 supportsAnchors = true,
                 supportsAnchorPersistence = false,
@@ -73,12 +77,14 @@ class SpatialSession2Test {
         }
     }
 
-    private class FakeRenderer : SceneRenderer {
+    private class FakeRenderer(
+        supportsOcclusion: Boolean = false,
+    ) : SceneRenderer {
         override val capabilities =
             RenderCapabilities(
                 supportsIbl = false,
                 supportsShadows = false,
-                supportsOcclusion = false,
+                supportsOcclusion = supportsOcclusion,
                 supportsAnimation = false,
             )
         val submitted = mutableListOf<SceneData>()
@@ -129,6 +135,21 @@ class SpatialSession2Test {
             it[5] = 1f
             it[10] = 1f
             it[15] = 1f
+        }
+
+    @Test
+    fun occlusionIsActiveOnlyWhenRendererProviderAndConfigAgree() =
+        runTest {
+            val capable = SpatialSession2(FakeProvider(supportsDepth = true), FakeRenderer(supportsOcclusion = true))
+            assertFalse(capable.occlusionActive) // depth is opt-in
+            capable.start(TrackingConfig(depth = true))
+            assertTrue(capable.occlusionActive)
+            capable.dispose()
+
+            val noDepth = SpatialSession2(FakeProvider(supportsDepth = false), FakeRenderer(supportsOcclusion = true))
+            noDepth.start(TrackingConfig(depth = true))
+            assertFalse(noDepth.occlusionActive)
+            noDepth.dispose()
         }
 
     @Test

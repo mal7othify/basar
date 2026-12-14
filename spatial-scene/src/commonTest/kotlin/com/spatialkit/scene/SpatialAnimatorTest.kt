@@ -37,6 +37,21 @@ class SpatialAnimatorTest {
     }
 
     @Test
+    fun startingAnAnimationDoesNotWriteTheNodeUntilUpdate() {
+        val animator = SpatialAnimator()
+        val node = CubeNode()
+        node.position = Vec3(5f, 5f, 5f)
+
+        // animate* may run off the frame thread (a tap handler): it must
+        // only enqueue; the node is written on the next update() tick.
+        animator.animatePosition(node, from = Vec3.ZERO, to = Vec3(1f, 0f, 0f), duration = 1f)
+        assertEquals(Vec3(5f, 5f, 5f), node.position)
+
+        animator.update(0f)
+        assertEquals(Vec3.ZERO, node.position)
+    }
+
+    @Test
     fun rotationAnimationSlerps() {
         val animator = SpatialAnimator()
         val node = CubeNode()

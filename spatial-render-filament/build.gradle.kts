@@ -68,8 +68,8 @@ android {
                 .toInt()
     }
 
-    // Compiled .filamat packages (scripts/compile-materials.sh, checked in)
-    // ship as AAR assets from src/androidMain/assets/materials/.
+    // Compiled .filamat packages (scripts/compile-materials.sh) are checked
+    // in exactly once, as AAR assets in src/androidMain/assets/materials/.
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

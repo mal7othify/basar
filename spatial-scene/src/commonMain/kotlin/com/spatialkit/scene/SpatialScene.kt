@@ -132,21 +132,24 @@ public class SpatialScene {
      * @param id Node ID to find
      * @return Node with matching ID or null
      */
-    public fun findNodeById(id: String): SpatialNode? {
-        rootNodes.forEach { root ->
-            root.findNodeById(id)?.let { return it }
+    public fun findNodeById(id: String): SpatialNode? =
+        lock.withLock {
+            for (root in rootNodes) {
+                root.findNodeById(id)?.let { return it }
+            }
+            null
         }
-        return null
-    }
 
     /**
      * Get all nodes in the scene (root + all descendants).
      */
     public fun getAllNodes(): List<SpatialNode> =
-        buildList {
-            rootNodes.forEach { root ->
-                add(root)
-                addAll(root.getAllDescendants())
+        lock.withLock {
+            buildList {
+                rootNodes.forEach { root ->
+                    add(root)
+                    addAll(root.getAllDescendants())
+                }
             }
         }
 

@@ -3,7 +3,9 @@ package com.spatialkit.compose
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import com.spatialkit.dsl.SpatialSceneScope
 import com.spatialkit.dsl.spatialScene
@@ -102,6 +104,11 @@ public fun SpatialView(
     onError: (EngineError) -> Unit = {},
     content: SpatialSceneScope.() -> Unit,
 ) {
+    // Always invoke the latest lambdas: the session stores them once at start.
+    val currentOnFrame by rememberUpdatedState(onFrame)
+    val currentOnError by rememberUpdatedState(onError)
+    val currentOnSessionReady by rememberUpdatedState(onSessionReady)
+
     // Create runtime and session (remember across recompositions)
     val runtime = remember { SpatialRuntime() }
     val session = remember { SpatialSession(runtime) }
@@ -129,7 +136,7 @@ public fun SpatialView(
     // Assign scene to session; report a failed scene build
     LaunchedEffect(built) {
         built.error?.let { e ->
-            onError(EngineError.AssetError(e.message ?: "Failed to parse model asset", e))
+            currentOnError(EngineError.AssetError(e.message ?: "Failed to parse model asset", e))
         }
         session.scene.clear()
         scene.nodes.forEach { session.scene.add(it) }
@@ -152,16 +159,12 @@ public fun SpatialView(
         try {
             session.start(
                 config = config.copy(preferredMode = mode),
-                onFrame = { frameData ->
-                    onFrame(frameData)
-                },
-                onError = { error ->
-                    onError(error)
-                },
+                onFrame = { frameData -> currentOnFrame(frameData) },
+                onError = { error -> currentOnError(error) },
             )
-            onSessionReady(session)
+            currentOnSessionReady(session)
         } catch (e: Exception) {
-            onError(EngineError.InitializationFailed(e.message ?: "Unknown error"))
+            currentOnError(EngineError.InitializationFailed(e.message ?: "Unknown error"))
         }
     }
 

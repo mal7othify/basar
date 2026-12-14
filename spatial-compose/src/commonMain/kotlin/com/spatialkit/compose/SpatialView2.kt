@@ -3,8 +3,16 @@ package com.spatialkit.compose
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.spatialkit.dsl.SpatialSceneScope
 import com.spatialkit.dsl.spatialScene
 import com.spatialkit.engine.EngineError
@@ -13,6 +21,8 @@ import com.spatialkit.scene.GltfParseException
 import com.spatialkit.scene.SpatialScene
 import com.spatialkit.scene.SpatialSession2
 import com.spatialkit.tracking.TrackingConfig
+import com.spatialkit.tracking.TrackingUnavailableException
+import kotlinx.coroutines.launch
 
 /**
  * The v2 AR view: the [SpatialView] programming model on the v2 runtime —
@@ -23,9 +33,22 @@ import com.spatialkit.tracking.TrackingConfig
  * [onFrame] on the frame thread. Gestures feed the session's
  * [com.spatialkit.scene.InteractionManager] and are applied per tick.
  *
+ * The callbacks always see the latest lambdas passed to this composable
+ * (they are read through `rememberUpdatedState`), so capturing plain
+ * locals in them is safe across recompositions.
+ *
+ * The session pauses while the hosting lifecycle is paused (camera
+ * released, frame loop stopped) and resumes with it.
+ *
+ * On Android, a missing or outdated ARCore launches the Play Store install
+ * flow and the session starts once the app resumes; an unsupported device
+ * reports [EngineError.NotSupported], a missing camera permission
+ * [EngineError.PermissionDenied], and a declined install
+ * [EngineError.InitializationFailed].
+ *
  * Platform support: Android renders through Filament + ARCore. iOS joins
- * with the R2 ARKit adapter (until then this composable renders nothing
- * there); desktop has no AR runtime.
+ * with the R2 ARKit adapter and desktop has no AR runtime — there this
+ * composable renders nothing and reports [EngineError.NotSupported] once.
  */
 @Composable
 public fun SpatialView2(
@@ -37,11 +60,19 @@ public fun SpatialView2(
     onError: (EngineError) -> Unit = {},
     content: SpatialSceneScope.() -> Unit = {},
 ) {
+    val currentOnFrame by rememberUpdatedState(onFrame)
+    val currentOnError by rememberUpdatedState(onError)
+    val currentOnSessionReady by rememberUpdatedState(onSessionReady)
+
     val stack = rememberSpatialStack2()
     DisposableEffect(stack) {
         onDispose { stack.dispose() }
     }
-    val session = stack.session ?: return
+    val session = stack.session
+    if (session == null) {
+        LaunchedEffect(stack) { currentOnError(EngineError.NotSupported) }
+        return
+    }
 
     // The content block is a build-once description (the v1 update model):
     // it runs when the lambda identity changes, never per frame. A model
@@ -57,7 +88,7 @@ public fun SpatialView2(
 
     LaunchedEffect(built) {
         built.error?.let { e ->
-            onError(EngineError.AssetError(e.message ?: "Failed to parse model asset", e))
+            currentOnError(EngineError.AssetError(e.message ?: "Failed to parse model asset", e))
         }
         session.scene.clear()
         built.scene.nodes.forEach { session.scene.add(it) }
@@ -68,17 +99,87 @@ public fun SpatialView2(
         modifier = if (gesturesEnabled) modifier.spatialGestures(session.interactions) else modifier,
     )
 
-    LaunchedEffect(session, config) {
+    // Bumped to re-run the start effect after an AR runtime install flow
+    // returns (TrackingUnavailableException.Reason.INSTALL_REQUESTED).
+    var startAttempt by remember { mutableIntStateOf(0) }
+    val awaitingInstall = remember { BooleanArray(1) }
+    LaunchedEffect(session, config, startAttempt) {
         try {
-            session.start(config = config, onFrame = onFrame, onError = onError)
-            onSessionReady(session)
+            session.start(
+                config = config,
+                onFrame = { frame -> currentOnFrame(frame) },
+                onError = { error -> currentOnError(error) },
+            )
+            currentOnSessionReady(session)
+        } catch (e: TrackingUnavailableException) {
+            when (e.reason) {
+                // The platform install UI is up; not an error yet. The
+                // lifecycle observer retries once the host resumes.
+                TrackingUnavailableException.Reason.INSTALL_REQUESTED -> awaitingInstall[0] = true
+
+                TrackingUnavailableException.Reason.DEVICE_NOT_SUPPORTED -> currentOnError(EngineError.NotSupported)
+
+                TrackingUnavailableException.Reason.PERMISSION_DENIED -> currentOnError(EngineError.PermissionDenied)
+
+                TrackingUnavailableException.Reason.INSTALL_REQUIRED,
+                TrackingUnavailableException.Reason.INSTALL_DECLINED,
+                TrackingUnavailableException.Reason.UNKNOWN,
+                ->
+                    currentOnError(
+                        EngineError.InitializationFailed(reason = e.message ?: "AR runtime unavailable"),
+                    )
+            }
         } catch (e: Exception) {
-            onError(
+            currentOnError(
                 EngineError.InitializationFailed(
                     reason = e.message ?: "Tracking session failed to start",
                 ),
             )
         }
+    }
+
+    // AR runtimes require pause/resume with the hosting lifecycle: keep the
+    // camera and frame loop off while the app is backgrounded.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val scope = rememberCoroutineScope()
+    DisposableEffect(lifecycle, session) {
+        var pausedByLifecycle = false
+        val observer =
+            LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_PAUSE -> {
+                        pausedByLifecycle = true
+                        session.stop()
+                    }
+
+                    Lifecycle.Event.ON_RESUME -> {
+                        if (awaitingInstall[0]) {
+                            // Back from the AR runtime install flow: run the
+                            // typed start path again rather than resume().
+                            awaitingInstall[0] = false
+                            pausedByLifecycle = false
+                            startAttempt++
+                        } else if (pausedByLifecycle) {
+                            pausedByLifecycle = false
+                            scope.launch {
+                                try {
+                                    session.resume()
+                                } catch (e: Exception) {
+                                    currentOnError(
+                                        EngineError.SessionFailed(
+                                            reason = e.message ?: "Tracking session failed to resume",
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    else -> Unit
+                }
+            }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 }
 
